@@ -6,6 +6,7 @@ import tempfile
 from threading import Event
 import time
 import unittest
+from unittest.mock import patch
 
 from loommode.host.decision import DecisionEntry
 from loommode.host.driver import DecisionHost
@@ -215,8 +216,26 @@ class StagePredecessorTests(unittest.TestCase):
             return original(**kwargs)
 
         scene.adapter.run_turn = run_turn
+        scene.advance(Node.TASK_COMPLETE)
+        # Exercise the same callback when a prior Decision acted on an Executor
+        # finding, as in the real F5X incomplete-task continuation.
+        trigger_ref = engine.state.decision_handoff_ref
+        read_json = scene.artifacts.read_json
+        executor_finding = {**read_json(trigger_ref), 'origin_role': 'Executor',
+                            'origin_activity': 'EXECUTOR_IMPLEMENT', 'resume_node': 'EXECUTOR_IMPLEMENT'}
+
+        def read_trigger(ref):
+            return executor_finding if ref == trigger_ref else read_json(ref)
+
+        with patch.object(scene.artifacts, 'read_json', side_effect=read_trigger):
+            scene.advance(Node.DECISION_MEDIATION)
         scene.advance(Node.COMPLETED)
         handoffs = [scene.artifacts.read_json(ref) for ref in engine.state.artifact_refs['DECISION_HANDOFF']]
+        self.assertEqual(handoffs[-1]['origin_role'], 'Promoter')
+        self.assertEqual(handoffs[-1]['origin_activity'], 'TASK_SELECTION')
+        self.assertEqual(handoffs[-1]['origin_activity'], handoffs[-1]['resume_node'])
+        self.assertIn(trigger_ref, handoffs[-1]['evidence_refs'])
+        self.assertFalse(handoffs[-1]['permissions_expanded'])
         checkpoint = engine.state.task_checkpoint_refs[engine.state.task_id]
         self.assertEqual(len(handoffs), 2)
         self.assertIn(checkpoint, handoffs[-1]['evidence_refs'])

@@ -2296,9 +2296,17 @@ class WorkflowEngine:
                 intent = self.artifacts.read_json(working.formal_task_intent_ref)
                 if direction and direction in intent['authority_refs']:
                     original = self.artifacts.read_json(working.decision_handoff_ref)
-                    handoff = {**original, 'task_id': working.task_id, 'resume_node': Node.TASK_SELECTION.value,
-                               'original_result_ref': direction, 'reason': 'Review the completed normal Task and direct the continuation.',
-                               'requested_treatment': 'RETAIN_INTERNAL',
+                    # This is a new procedural continuation. The triggering activity remains
+                    # evidence, including when the original finding came from Executor.
+                    handoff = {'origin': 'HOST_INTERNAL_ESCALATION', 'stage_id': working.stage_id,
+                               'task_id': working.task_id, 'origin_role': Role.PROMOTER.value,
+                               'origin_activity': Node.TASK_SELECTION.value, 'resume_node': Node.TASK_SELECTION.value,
+                               'category': 'INTERNAL_FINDING', 'original_result_ref': direction,
+                               'reason': 'Review the completed normal Task and direct the continuation.',
+                               'requested_treatment': 'RETAIN_INTERNAL', 'actual_scope': working.active_grant,
+                               'blocker_id': working.active_blocker_id,
+                               'retry_limits': copy.deepcopy(working.blocker_ledger), 'prior_mediation_count': 0,
+                               'owner_event': None, 'permissions_expanded': False,
                                'evidence_refs': [*original['evidence_refs'], working.decision_handoff_ref,
                                                  working.formal_task_intent_ref, working.latest_execution_report_ref, ref]}
                     working.decision_handoff_ref = self._save_artifact(working, 'DECISION', json.dumps(handoff, ensure_ascii=False))
