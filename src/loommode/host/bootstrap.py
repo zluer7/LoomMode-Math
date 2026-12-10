@@ -319,11 +319,11 @@ def _inspect_phase(root):
                 or not grant.contains(resource['task_id'], stage=resource['stage_id'])):
             raise WorkflowError('phase Stage request or Task differs from its actual authorization')
         return (verifier._pins[resource['owner_source_ref']],
-                *(resource[key] for key in ('caller_id', 'route', 'authorized_at_utc', 'valid_until_utc', 'limits')))
+                *(resource.get(key) for key in ('caller_id', 'route', 'authorized_at_utc', 'valid_until_utc', 'limits')))
 
     original = envelope(*stages[0])
     if any(envelope(*row) != original for row in stages[1:]):
-        raise WorkflowError('phase Stages must use one Owner source and one finite resource window')
+        raise WorkflowError('phase Stages must share their original Owner source and any explicit limits')
     windows = None
     if 'review_policy_ref' in phase:
         ref = phase['review_policy_ref']
@@ -373,6 +373,34 @@ class CallerVerification:
     limits = frozenset({'max_run_turns', 'per_turn_seconds', 'total_seconds',
                         'max_additional_charge'})
 
+    @classmethod
+    def validate_limits(cls, limits):
+        if (not isinstance(limits, dict) or not set(limits) <= cls.limits
+                or limits.get('max_additional_charge', 0) != 0
+                or any(type(value) is not int or (key != 'max_additional_charge' and value <= 0)
+                       for key, value in limits.items())):
+            raise WorkflowError('invalid explicit limits for the existing subscription route')
+
+    @staticmethod
+    def expiry(resource):
+        from datetime import timedelta
+
+        now = datetime.now(timezone.utc)
+        start = datetime.fromisoformat(resource['authorized_at_utc'])
+        raw_end = resource.get('valid_until_utc')
+        end = datetime.fromisoformat(raw_end) if raw_end is not None else None
+        duration = resource['limits'].get('total_seconds')
+        if start.tzinfo is None or start > now or (end is not None and end.tzinfo is None):
+            raise ValueError('invalid authorization dates')
+        if duration is not None:
+            cap = start + timedelta(seconds=duration)
+            if end is not None and end > cap:
+                raise ValueError('authorization exceeds explicit total duration')
+            end = cap if end is None else end
+        if end is not None and end <= now:
+            raise ValueError('authorization expired')
+        return end
+
     def __init__(self, config, authorities, task_policies):
         self._pins = dict(config['authorities'])
         self._originals = dict(authorities)
@@ -384,7 +412,7 @@ class CallerVerification:
         fields = {'origin', 'project', 'stage_id', 'task_id', 'workspace', 'caller_id',
                   'resource_ref', 'preparation_ref', 'owner_source_ref', 'supplement_ref',
                   'approved_limits', 'scope'}
-        if set(value) != fields or value['origin'] != 'CALLER_VERIFICATION_INPUT':
+        if not fields - {'supplement_ref'} <= set(value) <= fields or value['origin'] != 'CALLER_VERIFICATION_INPUT':
             raise WorkflowError('explicit caller verification input schema required')
         self._identity = (config['project'], config['stage_id'], value['task_id'],
                           str(Path(config['workspace']).resolve()))
@@ -396,22 +424,20 @@ class CallerVerification:
                 or len(set(value['scope'])) != len(value['scope'])
                 or set(value['scope']) != set(task_policies[value['task_id']].writable_paths)):
             raise WorkflowError('caller verification scope differs from current Host Task policy')
-        approved = value['approved_limits']
-        if (not isinstance(approved, dict) or set(approved) != self.limits
-                or any(type(approved[k]) is not int or approved[k] <= 0
-                       for k in self.limits - {'max_additional_charge'})
-                or type(approved['max_additional_charge']) is not int
-                or approved['max_additional_charge'] != 0):
-            raise WorkflowError('caller requires explicit subscription-only bounded approval')
+        self.validate_limits(value['approved_limits'])
         self._refs = [self._ref] + [value[k] for k in
-            ('resource_ref', 'preparation_ref', 'owner_source_ref', 'supplement_ref')]
+            ('resource_ref', 'preparation_ref', 'owner_source_ref', 'supplement_ref') if k in value]
         if (any(not isinstance(ref, str) or ref.startswith('HOST_') or ref not in authorities or ref not in self._pins
                 for ref in self._refs) or len(set(self._refs)) != len(self._refs)):
             raise WorkflowError('caller sources require distinct existing formal Authority refs')
-        self._required = [value['resource_ref'], value['supplement_ref']]
+        self._required = ([value['resource_ref'], value['supplement_ref']]
+                          if 'supplement_ref' in value and self.limits <= value['approved_limits'].keys() else [])
         self.followup_ref = config.get('followup_scope_grant_ref')
         self.followup_verification_checkpoint = config.get('followup_verification_checkpoint', False)
         self.followup_engine = None
+        messages = config.get('policy', {}).get('commit_messages', ())
+        self.stage_task_message = (messages[0] if len(messages) == 1
+                                   and messages[0].startswith('[{task_id}] ') else None)
         if 'followup_scope_grant_ref' in config:
             from loommode.workflow.governance import ScopeGrant
             if (not isinstance(self.followup_ref, str) or self.followup_ref in self._refs
@@ -453,25 +479,19 @@ class CallerVerification:
         fields = {'origin', 'project', 'stage_id', 'task_id', 'workspace', 'caller_id',
                   'owner_source_ref', 'supplement_ref', 'preparation_ref', 'limits',
                   'authorized_at_utc', 'valid_until_utc', 'route'}
-        if set(resource) != fields or resource['origin'] != 'OWNER_APPROVED_RESOURCE_AUTHORIZATION':
+        if (not fields - {'valid_until_utc', 'supplement_ref'} <= set(resource) <= fields
+                or resource['origin'] != 'OWNER_APPROVED_RESOURCE_AUTHORIZATION'):
             raise WorkflowError('actual pinned Owner resource authorization required')
         self._same_identity(resource)
-        if (not isinstance(resource['limits'], dict) or set(resource['limits']) != self.limits
-                or any(type(resource['limits'][key]) is not int for key in self.limits)
-                or any(resource[k] != value[k] for k in ('owner_source_ref', 'supplement_ref', 'preparation_ref'))
+        self.validate_limits(resource['limits'])
+        if (any(resource.get(k) != value.get(k) for k in ('owner_source_ref', 'supplement_ref', 'preparation_ref'))
                 or resource['limits'] != value['approved_limits']
                 or resource['route'] != 'existing_chatgpt_subscription_codex_app_server'):
             raise WorkflowError('caller resource sources, approved limits or route mismatch')
         try:
-            began = datetime.fromisoformat(resource['authorized_at_utc'])
-            until = datetime.fromisoformat(resource['valid_until_utc'])
-            now = datetime.now(timezone.utc)
-            valid = (began.tzinfo is not None and until.tzinfo is not None and began <= now < until
-                     and (until - began).total_seconds() <= value['approved_limits']['total_seconds'])
-        except (TypeError, ValueError):
-            valid = False
-        if not valid:
-            raise WorkflowError('caller resource approval expired or has an invalid fixed window')
+            self.expiry(resource)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise WorkflowError('caller resource approval expired or has an invalid fixed window') from error
         preparation = self._json(authorities[value['preparation_ref']])
         if (set(preparation) != {'origin', 'project', 'stage_id', 'task_id', 'workspace',
                                 'caller_id', 'scope', 'pins'}
@@ -486,10 +506,32 @@ class CallerVerification:
         return resource, preparation
 
     def followup_policy(self, task_id):
-        return self._verified_followup(task_id)[0]
+        if self.stage_task_message is None:
+            return self._verified_followup(task_id)[0]
+        engine = self.followup_engine
+        state = engine.state
+        lease = getattr(engine, '_workspace_writer_lease', None)
+        if (lease is None or not lease.held or lease.owner is not engine
+                or state.task_id != task_id or state.stage_closed or not state.formal_task_intent_ref):
+            raise WorkflowError('Stage Task policy requires current Intent and Writer')
+        engine.preflight_task(task_id)
+        engine.artifacts.assert_task_reference(state.formal_task_intent_ref, 'TASK_INTENT', task_id)
+        intent = engine.artifacts.read_json(state.formal_task_intent_ref)
+        stage = engine.executor.stage_policy
+        scope = tuple(intent['scope'])
+        if (intent['task_id'] != task_id or intent['workflow_path'] != 'NORMAL'
+                or not scope or len(set(scope)) != len(scope)
+                or not set(scope) <= set(stage.writable_paths)):
+            raise WorkflowError('new normal Task exceeds the original Stage file grant')
+        policy = replace(stage, writable_paths=scope,
+                         stageable_paths=tuple(path for path in stage.stageable_paths if path in scope),
+                         commit_messages=(self.stage_task_message.replace('[{task_id}]', f'[{task_id}]', 1),),
+                         normal_supply_authority_ref=None)
+        policy.preflight(bound=stage, check_tests=False)
+        return policy
 
     def followup_dispatch_evidence(self, task_id, materials):
-        if task_id == self._identity[2]:
+        if task_id == self._identity[2] or self.stage_task_message is not None:
             return None
         _, evidence = self._verified_followup(task_id)
         report = evidence['predecessor_report_ref']
@@ -510,9 +552,8 @@ class CallerVerification:
         if (lease is None or not lease.held or lease.owner is not engine or state.stage_closed
                 or state.task_id != task_id or state.formal_task_intent_ref not in state.artifact_refs.get('TASK_INTENT', [])):
             raise WorkflowError('followup requires registered current Intent and original Writer')
-        if (engine.executor.native_admission is None
-                or getattr(engine, 'caller_relay_verification', None) is None):
-            raise WorkflowError('followup requires the original native admission and caller relay')
+        if engine.executor.native_admission is None:
+            raise WorkflowError('followup requires the original native admission')
         intent_ref = state.formal_task_intent_ref
         engine.artifacts.assert_task_reference(intent_ref, 'TASK_INTENT', task_id)
         intent = engine.artifacts.read_json(intent_ref)
@@ -578,6 +619,11 @@ class CallerVerification:
 
     def selection_input_matches(self, intent):
         # Dynamic follow-on policy still requires a registered Intent and Writer.
+        if self.stage_task_message is not None:
+            scope = intent.get('scope') or []
+            return (intent['workflow_path'] == 'NORMAL' and bool(scope)
+                    and set(scope) <= set(self._input['scope'])
+                    and (intent['task_id'] != self._identity[2] or scope == self._input['scope']))
         return (intent['task_id'] != self._identity[2]
                 or self._intent_matches(intent, self._identity[2], self._input['scope']))
 
@@ -611,28 +657,33 @@ class CallerVerification:
             result['HOST_CALLER_ROOT_TASK'] = json.dumps({
                 'task_id': original_task, 'scope': self._input['scope'],
                 'required_authority_refs': self._required,
+                'stage_task_scope': self._input['scope'] if self.stage_task_message is not None else None,
             }, ensure_ascii=False)
+        if not native and not self._required:
+            return result
         result['HOST_CALLER_VERIFICATION'] = json.dumps({
             'origin': 'HOST_CALLER_VERIFICATION', 'source': 'DERIVED_HOST_REVALIDATION_NOT_A_NEW_GRANT',
             'project': project, 'stage_id': stage, 'task_id': task, 'workspace': workspace,
             'caller_id': self._input['caller_id'], 'intent_ref': intent_ref,
             'context_ref': None, 'approved_limits': resource['limits'], 'scope': scope,
-            'valid_until_utc': resource['valid_until_utc'], 'admitted_at_utc': self._checked_at,
+            'valid_until_utc': resource.get('valid_until_utc'), 'admitted_at_utc': self._checked_at,
             'preparation_pins_verified': len(preparation['pins']),
             'legal_evidence_refs': self._required,
             'host_only_source_pins': {ref: self._pins[ref]['sha256'] for ref in self._refs
                                       if ref not in self._required},
-            'limits': 'Source pins and scope/expiry were rechecked by Host. Included-usage permission, '
-                      'durable resource consumption, Writer, actual tools, Human and Result Gates remain '
-                      'separate caller/Host checks. Host-only bodies were not given to this role; '
-                      'cite only exact supplied original refs, never this dynamic label.'}, ensure_ascii=False)
+            'limits': 'The Host checks the actual authorization, any explicit limits and current service '
+                      'permission at dispatch. Roles do not request or prove remaining allowance. '
+                      'Cite supplied original refs, never this derived label.'}, ensure_ascii=False)
         return result
 
     def bind_context(self, state, activity, materials, authorities, context_ref, registry):
         expected = self.materials(state, activity, materials, authorities)
-        if activity not in self.activities:
+        label = 'HOST_CALLER_VERIFICATION'
+        if label not in expected:
+            if label in materials:
+                raise WorkflowError('unexpected caller verification projection')
             return expected
-        if materials.get('HOST_CALLER_VERIFICATION') != expected['HOST_CALLER_VERIFICATION']:
+        if materials.get(label) != expected[label]:
             raise WorkflowError('caller verification projection is forged or belongs to an old Context')
         record = registry.get(context_ref)
         from loommode.codex.context import ContextPurpose, FreshnessState
@@ -711,13 +762,14 @@ def _assemble_engine(facts, artifacts, state, adapter, *, scope_ref=None, soft_w
                         role_policy, profiles, value['stage_id'])
     verifier = facts['caller_verification']
     followup_ref = verifier.followup_ref if verifier else None
+    shared_tasks = verifier is not None and verifier.stage_task_message is not None
     executor = ExecutorRuntime(adapter, policy, facts['task_policies'], profiles,
-                               task_policy_provider=verifier.followup_policy if followup_ref else None)
+                               task_policy_provider=verifier.followup_policy if followup_ref or shared_tasks else None)
     engine = WorkflowEngine(state, facts['state_store'], artifacts, roles, executor, facts['authorities'],
                             stage_authorization_ref=value['stage_authorization_ref'],
                             local_commit_authorized=value['grants']['local_commit_authorized'],
                             scope_grant_refs=tuple(dict.fromkeys(ref for ref in (scope_ref, followup_ref) if ref)))
-    if followup_ref:
+    if followup_ref or shared_tasks:
         verifier.followup_engine = engine
     engine.caller_verification = verifier
     engine.soft_window_policy = soft_window_policy

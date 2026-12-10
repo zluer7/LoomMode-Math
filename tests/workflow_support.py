@@ -105,6 +105,7 @@ def install_test_windows(engine):
     engine._test_window_configuration = {'clock': lambda: 0.0,
         'scheduler': lambda delay, callback: (callback() or SimpleNamespace(cancel=lambda: None)),
         'test_durations': (0.0, 0.0)}
+    engine.soft_window_policy = SimpleNamespace(seconds=lambda owner, node: 0.0)
     owner = SimpleNamespace(engine=engine, stop_requested=False)
     windows = SoftWindows(owner, **engine._test_window_configuration)
     engine._test_windows = windows

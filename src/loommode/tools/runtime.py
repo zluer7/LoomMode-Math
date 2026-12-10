@@ -98,9 +98,14 @@ class ToolPolicy:
         if bound:
             if workspace != bound.workspace.resolve(strict=True) or self.profile != bound.profile:
                 raise LoomModeError(ErrorCategory.CONFIG_ERROR, 'task policy context mismatch')
-            for field in ('readable_paths', 'writable_paths', 'stageable_paths', 'commit_messages', 'test_specs'):
+            for field in ('readable_paths', 'writable_paths', 'stageable_paths', 'test_specs'):
                 if not set(getattr(self, field)).issubset(getattr(bound, field)):
                     raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, 'task grants exceed stage grants')
+            for message in self.commit_messages:
+                prefix, separator, suffix = message.partition('] ')
+                if (message not in bound.commit_messages
+                        and not (prefix.startswith('[') and separator and '[{task_id}] ' + suffix in bound.commit_messages)):
+                    raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, 'task checkpoint exceeds stage grant')
             if self.public_math_research and not bound.public_math_research:
                 raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, 'public research exceeds Stage grant')
         if check_tests:
@@ -203,13 +208,7 @@ class BoundedToolRuntime:
         """Narrow sticky stage tool declarations to current task grants."""
         with self._lock:
             self.assert_usable()
-            bound = self.stage_policy
-            policy.preflight(bound=replace(bound, profile=self.profile))
-            if policy.workspace.resolve(strict=True) != self.workspace or policy.profile != self.profile:
-                raise LoomModeError(ErrorCategory.CONFIG_ERROR, "task policy context mismatch")
-            for field in ("readable_paths", "writable_paths", "stageable_paths", "commit_messages", "test_specs"):
-                if not set(getattr(policy, field)).issubset(set(getattr(bound, field))):
-                    raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "task grants exceed stage grants")
+            policy.preflight(bound=replace(self.stage_policy, profile=self.profile))
             self.policy = policy
             self.files = BoundedFileSystem(self.workspace, readable=policy.readable_paths, writable=policy.writable_paths)
             self.tests = FixedTestRunner(self.workspace, policy.test_specs,

@@ -38,6 +38,7 @@ class CallerRelayTests(unittest.TestCase):
         self.host = DecisionHost(DecisionEntry(self.scene.projection()), self.scene.engine,
             allow_progress=True, window_clock=lambda: self.clock,
             window_scheduler=schedule, test_window_durations=(10.0, 10.0))
+        self.scene.engine.soft_window_policy = SimpleNamespace(seconds=lambda engine, node: 10.0)
         self.addCleanup(self.host.windows.close)
         self.pin = None
         self.verifier = self.host.require_caller_relay(task_id='FX-A1-A0',
@@ -396,6 +397,7 @@ class CallerRelayTests(unittest.TestCase):
         host = DecisionHost(DecisionEntry(scene.projection()),scene.engine,allow_progress=True,
             window_clock=lambda:100.0,window_scheduler=lambda delay,callback:SimpleNamespace(cancel=lambda:None),
             test_window_durations=(10.0,10.0))
+        scene.engine.soft_window_policy = SimpleNamespace(seconds=lambda engine, node: 10.0)
         self.addCleanup(host.windows.close)
         verifier = host.require_caller_relay(task_id='FX-A1-A0',caller_id='trusted-fixture-caller',source_provider=lambda:None)
         return scene,host,verifier

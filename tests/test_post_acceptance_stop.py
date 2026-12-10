@@ -36,6 +36,8 @@ class PostAcceptanceStopTests(unittest.TestCase):
             self.root / 'mechanics', normal_script(), grant=False, workspace=self.workspace)
         # Replace only the existing explicit fixture clock/wrapper, never runtime placement.
         self.engine.step = self.engine._unwrapped_step
+        self.engine.soft_window_policy = SimpleNamespace(
+            seconds=lambda engine, node: 1800.0 if node == Node.SOFT_REVIEW_WAIT else 3600.0)
         self.clock = [100.0]
         self.callbacks = []
         def schedule(delay, callback):

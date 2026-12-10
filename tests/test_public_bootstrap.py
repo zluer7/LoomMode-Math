@@ -209,7 +209,7 @@ class PublicBootstrapTests(unittest.TestCase):
             self.inspect()
         self.value['phase']['successors'][0]['config']['sha256'] = sha(successor)
         self.save()
-        with self.assertRaisesRegex(WorkflowError, 'one finite resource window'):
+        with self.assertRaisesRegex(WorkflowError, 'original Owner source and any explicit limits'):
             self.inspect()
         self.assertFalse((self.root / 'Runtime' / 'workflow').exists())
 
@@ -336,7 +336,7 @@ class PublicBootstrapTests(unittest.TestCase):
             with self.assertRaisesRegex(WorkflowError, 'cannot be reused'):
                 caller.reserve('prefix')
             with patch('tools.agent_test_caller.time.monotonic', return_value=deadline):
-                with self.assertRaisesRegex(WorkflowError, 'resource/time/route allowance unavailable'):
+                with self.assertRaisesRegex(WorkflowError, 'explicit authorization expired'):
                     caller.reserve('expired')
             for turn in range(3, caller.resource['limits']['max_run_turns'] + 1):
                 caller.reserve(str(turn))

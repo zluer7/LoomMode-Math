@@ -16,13 +16,13 @@
 
 把完整目标、原题、独立工作目录、资源边界及保留给 Owner 的重大事项一次交给受信操作者。阶段计划、任务拆分、普通技术选择与授权内纠正由团队在现有合法路由内办理。准备人员据已有本机配置和真实授权装配 Product 绑定并保存预检，使用普通 Windows 独立终端运行 `serve`，在另一个终端以同一绑定和实际 endpoint 查询状态。
 
-单次人工试用使用 `automatic=false` 并按原 2.0.0 指南逐次 `advance`。具有整体委托的 Product 可用 `automatic=true`，按实际绑定选择 `current_stage`、`major_phase` 或 `explicit_bounded_scope`。计划与验收通知遵循相应真实软窗口。符合本地 Git 授权并通过实际 Result Gate 和固定检查后，Host 才能保存相应检查点。 [受管单任务指南](MANAGED_TASK.md)
+单次人工试用使用 `automatic=false` 并按原 2.0.0 指南逐次 `advance`。具有整体委托的 Product 可用 `automatic=true`，按实际绑定选择 `current_stage`、`major_phase` 或 `explicit_bounded_scope`。普通调度直接接续。明确的 Owner 审阅窗口按照原件执行。符合本地 Git 授权并通过实际 Result Gate 和固定检查后，Host 才能保存相应检查点。 [受管单任务指南](MANAGED_TASK.md)
 
 ## Codex 统一协调入口
 
 用户提供独立的新项目目录、冻结命题和真实整体授权。书面证明是下列入口的默认交付。若用户要求 Lean、外部计算、网络检索或其他特殊成果，继续使用相应的原装配入口和实际授权。
 
-协调者从实际授权保留原件，并填写有限书面证明的结构化输入。所需键为 `stage_id`、带路径和摘要的 `owner_source`、时区明确的 `authorized_at_utc` 和 `valid_until_utc`、`limits`、`review_seconds`、`acceptance_seconds` 以及明确的 `local_commit_authorized: true`。技术身份由协调者按现有编号约定选择。额度字段沿用 `per_turn_seconds`、`max_run_turns`、`total_seconds` 和 `max_additional_charge`。同一委托有多个测试时，协调者在全局剩余量内分配，不重置账本。
+协调者保留实际授权原件。基本字段为 `stage_id`、原件路径与摘要 `owner_source`、时区明确的 `authorized_at_utc` 和本地检查点真实允许时的 `local_commit_authorized: true`。普通委托省略 `valid_until_utc`、`limits`、`review_seconds` 和 `acceptance_seconds`。仅转录 Owner 明确指定的有效期、限额或配对审阅窗口。现有订阅的实际使用许可由 Caller 在实际派发处核验。
 
 一次环境准备后，从可信本地配置复用 Python 文件定位和 SHA-256，以及现有 `codex` 安装配置。技术配置为 `{"python":{"path":"...","sha256":"..."},"codex":{...}}`，后者与 `agent_test_setup.py` 原 schema 相同。
 
@@ -32,7 +32,7 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op prefl
 python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 ```
 
-最后一条在普通 Windows 独立持久终端执行。在同一对话使用 `control --op status` 查询实际修订号，通过原 `--frame` 提交 `current_stage` 的自动发起请求。使用 `notice --binding BINDING_JSON` 读取当前真实通知，将实际内容和时限转达给 Owner，再用同一命令附 `--already-relayed PLAN_WINDOW_ID` 登记。登记依据是协调者实际转达，Owner 已读及接受需要各自的真实证据。在发起前检查观察客户端就绪。发起后立即在另一持久客户端启动 `notice --binding BINDING_JSON --wait-seconds 3600 --node SOFT_REVIEW_WAIT`；阶段接受用 `--node SOFT_ACCEPTANCE_WAIT`，连续阶段可加 `--stage STAGE_ID`。观察不构成送达。实际发送后立即按原窗口编号登记；登记中断时可用同一编号重试。异议和撤销继续使用原 Canonical Owner 请求。
+最后一条在普通 Windows 独立持久终端执行。查询实际修订号，以已显示授权范围和原 `--frame` 发出自动 START。普通阶段通知从 `control --op status` 的 `facts.owner_notice` 读取，无需送达登记。只在 Owner 明确委托的审阅窗口中，按实际通知使用 `notice` 观察与原窗口登记入口。撤销和反对沿用 Canonical Owner 请求。
 
 换对话时交接原绑定与实际 endpoint，仍用同一入口查询、暂停、恢复和正常结束。核对受管接受、检查点、Stage Record 和最终通知后交付。归档实际运行的这些回执和原结果。结构固定测试只验证题面字节和基本交付结构，数学正确性以适用独立审查及具体证明为依据。
 
@@ -52,16 +52,18 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 
 同一项目连续运行时，首次 bootstrap 可引用一个已有的 `MAJOR_PHASE` 或 `EXPLICIT_BOUNDED_SCOPE` Grant。Grant 声明有序 Stage 身份，各 Stage 的实际计划和任务由本次受管流程产生。首 Stage 的 `phase` 配置字段包含 `authority_ref`、当前 setup 请求的文件摘要 `request` 及有序 `successors`。每个后继项含 `config` 与 `request` 两个 `{path, sha256}` 文件引用。每个 Stage 出具自己的普通 bootstrap 和原始 Caller 绑定，并以同一授权原件、订阅路由、时间窗和额度达成一致。
 
-在原公开工厂固定 `CONFIG_PATH`、`CONFIG_SHA256` 和 `PHASE_CALLER_PIN`。由普通 Windows 独立终端启动一份绑定，用已显示的授权范围、原授权引用与摘要发起相应的 `major_phase` 或 `explicit_bounded_scope`。所有 Stage 共用原 Writer、Adapter、Registry 和 `phase-accounting` 账本。独立 Stage 的实际通知转交选择文件为 `notice-relay-selection-STAGE_ID.json`。阶段切换沿用原审阅窗口、阶段正式记录和当前权限校验。
+在原公开工厂固定 `CONFIG_PATH`、`CONFIG_SHA256` 和 `PHASE_CALLER_PIN`。由普通 Windows 独立终端启动一份绑定，用已显示的授权范围、原授权引用与摘要发起相应的 `major_phase` 或 `explicit_bounded_scope`。所有 Stage 共用原 Writer、Adapter、Registry 和 `phase-accounting` 账本。阶段切换核对正式阶段记录、实际权限和任何明确设置的审阅窗口。
 
-实际转交通知并写入原有本地 capture 选择文件后，可在当前绑定与 endpoint 上执行 `--op verify-caller-relay`。该入口调用同一 Host 验证器，返回真实引用和当前窗口状态，耗用零模型回合。软审阅仍按原 deadline 到期。单 Stage 的文件名为 `notice-relay-selection.json`。
+对于明确设置的人工审阅窗口，实际转交通知并写入原有本地 capture 选择文件后，可在当前绑定与 endpoint 上执行 `--op verify-caller-relay`。该入口调用同一 Host 验证器，返回真实引用和当前窗口状态，耗用零模型回合。软审阅仍按原 deadline 到期。单 Stage 的文件名为 `notice-relay-selection.json`。
 
 已有各 Stage 的获准 `SETUP.json` 时，可沿用 `agent_test_setup.py --phase-request` 生成同一套公开工厂和绑定。输入 origin 为 `LOOMMODE_PHASE_SETUP_REQUEST`，包含父授权引用 `scope_grant_ref` 及有序 `stages` 文件摘要列表。沿用原 `--activate`、`--owner-source-sha256` 和全新 `--target`。生成配置时不启动模型。
 
-需要在已授权时限内缩短普通软审阅时，同一 Phase 可在 `review_policy_ref` 引用适用于全部 Stage 的同一初始授权材料。原件包含 `origin: OWNER_PHASE_SOFT_WINDOWS`、`scope_grant_ref`、`scope_grant_sha256`、正整数 `review_seconds` 和 `acceptance_seconds`。Host 比对该原件和当前父 Grant，以实际等待时长发布通知及回执。缺少这个可选输入时使用 1800 和 3600 秒默认值。明确反对和其他硬门禁各自按原流程处理。
+Owner 明确要求阶段审阅窗口时，同一 Phase 可在 `review_policy_ref` 引用适用于全部 Stage 的同一初始授权材料。原件包含 `origin: OWNER_PHASE_SOFT_WINDOWS`、`scope_grant_ref`、`scope_grant_sha256`、正整数 `review_seconds` 和 `acceptance_seconds`。Host 比对该原件和当前父 Grant，以实际等待时长发布通知及回执。缺少这个输入时，普通计划批准和正式阶段收束直接接续。明确反对和其他硬门禁各自按原流程处理。
 
 此配置支持同一 Host 的正常 Stage 转交。`checkpoint_restart` 继续由单 Stage 入口承担。实际跨 Stage 重启和启用新审阅时长的受管运行仍需各自的实机验证。
 
-## 已知只读选题的内部保护与再入
+## 正常任务接续内部 Decision 指令
 
-本候选在 Caller 受管的自动委托内保留具体受阻的 Task 选择，显示 `protected_selection_ref` 及当前 Decision 活动。Decision 使用实际保护回执组织原授权内的材料补正或选择替代路径。后续由 Host 重新核验同一 run、Writer、已关闭的前序效果、Git、真实授权及原账本，再开放原选题。状态查询、正式软窗口通知与任何实际 Owner 决定沿用原入口。 `SAFE_STOP`、真正 Hard Gate 及未知效果仍按其实际保护处理。现有单 Stage 检查点重启限于其原适用边界。 [治理补充](LoomMode_Delegation_Governance_Supplement_v001.md) · [候选版本说明](Recovery_Release_Notes.md)
+当确有进一步证据或实质工作要做，Decision 可发出内部 `FOLLOWUP_DECOMPOSITION` 指令，Promoter 用普通 Task 和前向编号落实。应引用实际 Decision 回执。检查点完成后，Host 向 Decision 提供原命令、报告和检查点，Decision 裁决下一步。
+
+当 Owner 明确授权同一 Stage 内的多个本地检查点，setup 的 Stage policy 可提供唯一 Git 消息模板 `[{task_id}] Record research checkpoint`。首次正式 Task 使用实际 ID，后继使用 Promoter 选定的新 ID 及在 Stage 授权内的文件子集。固定测试、Writer、报告验证和 Git 检查点保持原门禁。已冻结授权或精确任务范围只在本来的范围内生效。 [治理补充](LoomMode_Delegation_Governance_Supplement_v001.md)

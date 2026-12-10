@@ -13,7 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from loommode.host.bootstrap import _binary, _pinned, _regular, _directory, _output_path, inspect_config
+from loommode.host.bootstrap import CallerVerification, _binary, _pinned, _regular, _directory, _output_path, inspect_config
 from loommode.workflow.errors import WorkflowError
 from loommode.workflow.state import unique_json_object
 
@@ -51,10 +51,10 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
     request_pin = pin(request_path)
     request = json.loads(_pinned(request_pin)[1], object_pairs_hook=unique_json_object)
     fields = {'project','stage_id','task_id','caller_id','workspace','records_root','runtime_root',
-              'records_tuple','owner_source','stage_authority','resource_authorization','resource_supplement',
+              'records_tuple','owner_source','stage_authority','resource_authorization',
               'codex','policy'}
     optional = {'followup_scope_grant', 'local_commit_authorized', 'checkpoint_restart', 'public_math_research',
-                'soft_window_policy', 'followup_verification_checkpoint'}
+                'soft_window_policy', 'followup_verification_checkpoint', 'resource_supplement'}
     if not isinstance(request, dict) or not fields <= set(request) <= fields | optional:
         raise WorkflowError('explicit one-Task setup request schema required')
     local_commit = request.get('local_commit_authorized', False)
@@ -66,7 +66,7 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
     if 'followup_scope_grant' in request:
         _pinned(followup_pin)
     originals = {key: _pinned(request[key])[1] for key in
-                 ('owner_source','stage_authority','resource_authorization','resource_supplement')}
+                 ('owner_source','stage_authority','resource_authorization','resource_supplement') if key in request}
     if any(not body.strip() for body in originals.values()):
         raise WorkflowError('nonempty independently supplied original authority required')
     if activate and owner_source_sha256 != request['owner_source']['sha256']:
@@ -76,14 +76,15 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
     if any(resource.get(k) != v for k,v in identity.items()):
         raise WorkflowError('actual Owner resource identity differs from requested setup')
     # Source originals refer to these fixed local names, never to mutable spend.
-    expected = {'owner_source_ref':'owner-original','supplement_ref':'resource-supplement',
-                'preparation_ref':'prepared-inputs'}
+    expected = {'owner_source_ref':'owner-original', 'preparation_ref':'prepared-inputs'}
+    if 'resource_supplement' in originals:
+        expected['supplement_ref'] = 'resource-supplement'
+    elif resource.get('supplement_ref') is not None:
+        raise WorkflowError('resource refers to a missing original supplement')
     if any(resource.get(k) != v for k,v in expected.items()):
         raise WorkflowError('resource original must select exact distinct immutable sources')
     limits = resource['limits']
-    if (not 1 <= limits['max_run_turns'] <= 100 or not 1 <= limits['per_turn_seconds'] <= 600
-            or not 1800 < limits['total_seconds'] <= 86400 or limits['max_additional_charge'] != 0):
-        raise WorkflowError('finite one-Task subscription-only limits required, including normal review window')
+    CallerVerification.validate_limits(limits)
     for key in ('workspace','records_root','runtime_root'):
         _directory(request[key])
     target = Path(target).absolute()
@@ -102,19 +103,25 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
                     'setup-helper':pin(Path(__file__))}}
     authorities = {'owner-original':request['owner_source'],'owner-stage':request['stage_authority'],
                    'approved-resources':request['resource_authorization'],
-                   'resource-supplement':request['resource_supplement'],
                    'prepared-inputs':put(target/'prepared-inputs.json', prep)}
+    if 'resource_supplement' in originals:
+        authorities['resource-supplement'] = request['resource_supplement']
     caller = {'origin':'CALLER_VERIFICATION_INPUT', **identity,
               'resource_ref':'approved-resources', 'approved_limits':limits, 'scope':scope, **expected}
     authorities['caller-input'] = put(target/'caller-input.json', caller)
     policy = request['policy']
     if not activate and local_commit:
         policy = {key: policy[key] for key in ('readable', 'writable', 'tests')}
+    task_policy = policy
+    if any(message.startswith('[{task_id}] ') for message in policy.get('commit_messages', ())):
+        task_policy = {**policy, 'commit_messages': [
+            message.replace('[{task_id}]', f'[{request["task_id"]}]', 1)
+            if message.startswith('[{task_id}] ') else message for message in policy['commit_messages']]}
     config = {'schema_version':1, **{k:request[k] for k in ('project','stage_id','workspace','records_root','runtime_root','records_tuple')},
               'stage_authorization_ref':'owner-stage', 'authorities':authorities,
               'roles':{role:pin(ROOT/'config/roles'/(role+'.md')) for role in ('Promoter','Constraint','Discussant','Decision')},
               'codex':{**codex,'connect_on_assembly':bool(activate)},
-              'policy':policy, 'task_policies':{request['task_id']:policy},
+              'policy':policy, 'task_policies':{request['task_id']:task_policy},
               'grants':{'allow_progress':bool(activate),'allow_owner_events':bool(activate),'local_commit_authorized':bool(activate and local_commit)},
               'caller_verification_ref':'caller-input'}
     if followup_pin is not None:

@@ -30,8 +30,9 @@ class NativeExecutorAdmission:
         if (engine._busy or engine.state.in_flight_activity
                 or engine.state.current_node != 'STAGE_START' and not resumed
                 or getattr(engine.executor, 'native_admission', None) is not None
-                or caller is None or relay is None
-                or relay.task_id != task_id or relay.caller_id != caller_id
+                or caller is None
+                or (engine.soft_window_policy is not None and
+                    (relay is None or relay.task_id != task_id or relay.caller_id != caller_id))
                 or caller._input['task_id'] != task_id or caller._input['caller_id'] != caller_id
                 or not callable(reserve) or not callable(seal)):
             raise WorkflowError('native admission requires initial trusted Host, current Caller/Relay and callbacks')
@@ -114,8 +115,12 @@ class NativeExecutorAdmission:
         engine = self.host.engine
         caller = engine.caller_verification
         result = caller.materials(state, 'EXECUTOR_IMPLEMENT', materials, engine.authority, native=True)
-        result = engine.caller_relay_verification.materials(state, 'EXECUTOR_IMPLEMENT', result, native=True)
-        for label in ('HOST_CALLER_VERIFICATION', 'HOST_CALLER_RELAY_VERIFICATION'):
+        labels = ['HOST_CALLER_VERIFICATION']
+        relay = getattr(engine, 'caller_relay_verification', None)
+        if relay is not None:
+            result = relay.materials(state, 'EXECUTOR_IMPLEMENT', result, native=True)
+            labels.append('HOST_CALLER_RELAY_VERIFICATION')
+        for label in labels:
             projection = json.loads(result[label])
             projection.update(context_ref=context_ref, purpose='development', phase='IMPLEMENTATION',
                               intent_ref=binding['intent_ref'], final_ref=binding['final_ref'])
@@ -137,14 +142,16 @@ class NativeExecutorAdmission:
         checks = value['checks']
         fields = {'reservation_consumed', 'limits_checked', 'chain_ordinal', 'global_ordinal',
                   'checked_at_utc', 'valid_until_utc'}
+        limit = resource['limits'].get('max_run_turns')
         if (not isinstance(checks, dict) or set(checks) != fields
                 or checks['reservation_consumed'] is not True or checks['limits_checked'] is not True
                 or type(checks['chain_ordinal']) is not int
-                or not 1 <= checks['chain_ordinal'] <= resource['limits']['max_run_turns']
+                or checks['chain_ordinal'] < 1
+                or (limit is not None and checks['chain_ordinal'] > limit)
                 or type(checks['global_ordinal']) is not int or checks['global_ordinal'] < 1
-                or checks['valid_until_utc'] != resource['valid_until_utc']
-                or request['valid_until_utc'] != resource['valid_until_utc']
-                or request['deadline_seconds'] != resource['limits']['per_turn_seconds']):
+                or checks['valid_until_utc'] != resource.get('valid_until_utc')
+                or request['valid_until_utc'] != resource.get('valid_until_utc')
+                or request['deadline_seconds'] != resource['limits'].get('per_turn_seconds')):
             raise WorkflowError('native caller reservation/limit check is missing or outside approval')
         observed = datetime.fromisoformat(request['observed_at_utc'])
         checked = datetime.fromisoformat(checks['checked_at_utc'])
@@ -176,8 +183,8 @@ class NativeExecutorAdmission:
                          'adapter_owner_id': adapter.owner_id, 'purpose': 'development', 'phase': 'IMPLEMENTATION'}
         request = {'reservation_id': request_id, 'binding': exact_binding, 'model': model,
                    'reasoning_effort': effort, 'quota_snapshot_pin': quota_pin,
-                   'observed_at_utc': observed, 'valid_until_utc': resource['valid_until_utc'],
-                   'deadline_seconds': resource['limits']['per_turn_seconds']}
+                   'observed_at_utc': observed, 'valid_until_utc': resource.get('valid_until_utc'),
+                   'deadline_seconds': resource['limits'].get('per_turn_seconds')}
         reservation_pin = self.reserve(copy.deepcopy(request))
         reservation, row, _ = self._reservation(reservation_pin, request)
         # Refresh originals after the trusted callback, not from its output.

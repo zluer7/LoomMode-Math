@@ -185,6 +185,33 @@ class CallerVerificationTests(unittest.TestCase):
         self.assertEqual(self.scene.engine.grant().authority_ref, 'owner')
         self.assertFalse(self.scene.engine.state.owner_accepted)
 
+    def test_ordinary_dispatch_needs_no_resource_supplement_or_numeric_limits(self):
+        resource = json.loads(self.sources['approved-resources'])
+        resource['limits'] = {}
+        resource.pop('valid_until_utc')
+        resource.pop('supplement_ref')
+        self.put('approved-resources', resource)
+        caller = json.loads(self.sources['caller-input'])
+        caller['approved_limits'] = {}
+        caller.pop('supplement_ref')
+        self.put('caller-input', caller)
+        del self.config['authorities']['resource-supplement']
+        del self.sources['resource-supplement']
+        del self.scene.engine.authority['resource-supplement']
+        self.scene.engine.soft_window_policy = None
+        selection = next(result for node, result in self.scene.adapter.script if node == Node.TASK_SELECTION)
+        selection['intent']['authority_refs'] = ['owner']
+        self.install()
+        self.scene.advance(Node.EXECUTOR_IMPLEMENT)
+        prompts = {call['prompt'].split('\nACTIVITY: ', 1)[1].split('\n', 1)[0]: supplied(call['prompt'])
+                   for call in self.scene.adapter.prompts}
+        task_selection = prompts['TASK_SELECTION']
+        self.assertNotIn('approved-resources', task_selection)
+        self.assertNotIn('resource-supplement', task_selection)
+        self.assertNotIn('HOST_CALLER_VERIFICATION', task_selection)
+        self.assertEqual(self.scene.engine.state.soft_window_events, [])
+        self.assertIsNone(CallerVerification.expiry(resource))
+
     def test_required_originals_remain_available_to_executor_without_host_only_bodies(self):
         self.scene.advance(Node.EXECUTOR_IMPLEMENT)
         material = self.scene.engine._materials(self.scene.engine.state,Node.EXECUTOR_IMPLEMENT)

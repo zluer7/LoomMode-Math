@@ -99,7 +99,7 @@ class AgentTestDiagnosticsTests(unittest.TestCase):
     def test_adapter_forwards_explicit_deadline_and_safe_diagnostics(self):
         from tests.support import make_repo
         workspace=make_repo(self.root/'repo')
-        for explicit,expected in ((240,240),(None,420)):
+        for explicit,expected in ((240,240),(None,None)):
             with self.subTest(explicit=explicit):
                 client,_=self.client()
                 client.process=SimpleNamespace(poll=lambda:None)
@@ -115,13 +115,16 @@ class AgentTestDiagnosticsTests(unittest.TestCase):
                 def fail(**kwargs):
                     self.assertEqual(kwargs['deadline_seconds'],expected)
                     client.last_turn_diagnostics={'thread_id':'thread','turn_id':'turn','transport_timing':timing}
-                    raise LoomModeError(ErrorCategory.DEADLINE_EXCEEDED,'synthetic deadline')
+                    category = ErrorCategory.DEADLINE_EXCEEDED if expected is not None else ErrorCategory.TURN_INTERRUPTED
+                    raise LoomModeError(category,'synthetic turn termination')
                 client.run_turn=fail
                 result=adapter.run_turn(thread_id='thread',prompt='synthetic',model='fixture',reasoning_effort='low',
                                         tool_profile=policy.profile,deadline_seconds=explicit)
                 self.assertFalse(result.success)
-                self.assertEqual(result.error.category,ErrorCategory.DEADLINE_EXCEEDED)
-                self.assertEqual(safe_observation(adapter.last_safe_observation)['transport_timing'],timing)
+                expected_category = ErrorCategory.DEADLINE_EXCEEDED if expected is not None else ErrorCategory.TURN_INTERRUPTED
+                self.assertEqual(result.error.category, expected_category)
+                safe_timing = safe_observation(adapter.last_safe_observation)['transport_timing']
+                self.assertEqual(safe_timing, timing)
 
     def test_safe_timing_rejects_arbitrary_text_nonfinite_and_wrong_types(self):
         timing={'wait_phase':'MATCHING_TERMINAL','deadline_seconds':240,

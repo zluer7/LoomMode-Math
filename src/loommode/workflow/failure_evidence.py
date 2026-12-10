@@ -164,8 +164,8 @@ def safe_observation(value, stage='transport'):
     if (isinstance(timing,dict) and set(timing)==keys
             and isinstance(timing['wait_phase'],str)
             and timing['wait_phase'] in {'ADMISSION','TURN_START_RESPONSE','MATCHING_TERMINAL','PUBLICATION'}
-            and type(timing['deadline_seconds']) in {int,float} and math.isfinite(timing['deadline_seconds'])
-            and 0 < timing['deadline_seconds'] <= 86400
+            and (timing['deadline_seconds'] is None or type(timing['deadline_seconds']) in {int,float}
+                 and math.isfinite(timing['deadline_seconds']) and 0 < timing['deadline_seconds'] <= 86400)
             and type(timing['elapsed_before_diagnosis_ms']) is int
             and 0 <= timing['elapsed_before_diagnosis_ms'] <= 604800000
             and type(timing['turn_start_sent_or_uncertain']) is bool

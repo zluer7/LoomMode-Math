@@ -63,7 +63,8 @@ class CallerRelayVerification:
                 or any(value[k] != v for k, v in self._identity().items())):
             raise WorkflowError('relay source schema, identity or local-capture classification mismatch')
         now = datetime.now(timezone.utc)
-        if not self._time(value['relayed_at_utc']) <= now < self._time(value['valid_until_utc']):
+        expiry = value['valid_until_utc']
+        if self._time(value['relayed_at_utc']) > now or (expiry is not None and self._time(expiry) <= now):
             raise WorkflowError('relay source is future-dated or expired')
         return value
 

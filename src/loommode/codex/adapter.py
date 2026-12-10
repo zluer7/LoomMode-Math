@@ -58,7 +58,7 @@ def _serialized(method):
 class AdapterConfig:
     default_model: str = "gpt-6.1-sol"
     default_reasoning_effort: str = "low"
-    default_turn_deadline_seconds: float = 420.0
+    default_turn_deadline_seconds: float | None = None
     rpc_timeout_seconds: float = 90.0
     builtin_shell_enabled: bool = False
     executor_workspace_development: bool = False
@@ -74,7 +74,8 @@ class AdapterConfig:
                 ErrorCategory.CONFIG_ERROR,
                 "global shell toggle is unsupported; select Executor workspace development explicitly",
             )
-        if self.default_turn_deadline_seconds <= 0 or self.rpc_timeout_seconds <= 0:
+        if ((self.default_turn_deadline_seconds is not None and self.default_turn_deadline_seconds <= 0)
+                or self.rpc_timeout_seconds <= 0):
             raise LoomModeError(ErrorCategory.CONFIG_ERROR, "Adapter timeouts must be positive")
         if type(self.live_context_limit) is not int or not 7 <= self.live_context_limit <= 32:
             raise LoomModeError(ErrorCategory.CONFIG_ERROR, "live Context limit must be 7..32")

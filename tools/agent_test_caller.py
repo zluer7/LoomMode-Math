@@ -40,8 +40,9 @@ class OneTaskCaller:
         self.lock = RLock()
         self._event_count, self._head, self._identity_pin = 0, None, None
         self._select_stage(config, request_pin)
-        remaining = (datetime.fromisoformat(self.resource['valid_until_utc']) - datetime.now(timezone.utc)).total_seconds()
-        self.monotonic_deadline = time.monotonic() + remaining
+        expiry = host.engine.caller_verification.expiry(self.resource)
+        self.monotonic_deadline = (None if expiry is None else
+                                   time.monotonic() + (expiry - datetime.now(timezone.utc)).total_seconds())
         self.check()
         _output_path(self.directory.parent, self.directory)
         original = phase_identity if phase_identity is not None else {
@@ -88,25 +89,12 @@ class OneTaskCaller:
         return {'identity_sha256': self._identity_pin['sha256'], 'ledger_head': self._head,
                 'ledger_count': self._event_count}
 
-    def recovery_snapshot(self, prior=None):
-        self.check()
-        _pinned(self._identity_pin)
-        current = self._checkpoint_rows()
-        if prior is not None:
-            count = prior['ledger_count']
-            if (current['identity_sha256'] != prior['identity_sha256']
-                    or not 0 < count <= current['ledger_count']
-                    or hashlib.sha256((self.directory / ('event-%06d.json' % count)).read_bytes()).hexdigest()
-                    != prior['ledger_head']):
-                raise WorkflowError('original protected-selection Caller chain changed')
-        return current
-
     def checkpoint_snapshot(self, *, check_live=True):
         if check_live:
             self.check()
         _pinned(self._identity_pin)
         relay = self.host.engine.caller_relay_verification
-        return {**self._checkpoint_rows(), 'relay': relay.checkpoint_snapshot(check_live=check_live)}
+        return {**self._checkpoint_rows(), 'relay': relay.checkpoint_snapshot(check_live=check_live) if relay else None}
 
     def check(self):
         engine = self.host.engine
@@ -122,13 +110,8 @@ class OneTaskCaller:
         current, _ = engine.caller_verification._check(engine.authority)
         if current != self.resource or any(current[k] != v for k, v in self.identity.items()):
             raise WorkflowError('caller original resource binding changed')
-        now = datetime.now(timezone.utc)
-        start = datetime.fromisoformat(current['authorized_at_utc'])
-        expiry = datetime.fromisoformat(current['valid_until_utc'])
-        if (not start <= now < expiry or time.monotonic() >= self.monotonic_deadline
-                or (now - start).total_seconds() >= current['limits']['total_seconds']
-                or current['limits']['max_additional_charge'] != 0):
-            raise WorkflowError('caller fixed resource/time/route allowance unavailable')
+        if self.monotonic_deadline is not None and time.monotonic() >= self.monotonic_deadline:
+            raise WorkflowError('caller explicit authorization expired')
         engine.grant()
         if self.host.stop_requested or engine.state.stage_closed:
             raise WorkflowError('caller cannot dispatch after an actual stop/Stage close')
@@ -172,7 +155,8 @@ class OneTaskCaller:
         if any(row['reservation_id'] == reservation_id for row in rows):
             raise WorkflowError('reservation identity cannot be reused')
         ordinal = sum(row['kind'] == 'reserve' for row in rows) + 1
-        if ordinal > resource['limits']['max_run_turns']:
+        limit = resource['limits'].get('max_run_turns')
+        if limit is not None and ordinal > limit:
             raise WorkflowError('caller actual finite call allowance exhausted')
         pin = self.append('reserve', reservation_id, ordinal=ordinal, **fields)
         return ordinal, pin
@@ -196,8 +180,8 @@ class OneTaskCaller:
         if (not task or any(binding.get(k) != v for k, v in expected.items())
                 or binding.get('scope') != engine.caller_verification.task_scope(task)
                 or binding.get('purpose') != 'development' or binding.get('phase') != 'IMPLEMENTATION'
-                or request['valid_until_utc'] != self.resource['valid_until_utc']
-                or request['deadline_seconds'] != self.resource['limits']['per_turn_seconds']):
+                or request['valid_until_utc'] != self.resource.get('valid_until_utc')
+                or request['deadline_seconds'] != self.resource['limits'].get('per_turn_seconds')):
             raise WorkflowError('native callback request differs from actual authorization')
 
     def reserve_native(self, request):
@@ -213,7 +197,7 @@ class OneTaskCaller:
                      'checks': {'reservation_consumed': True, 'limits_checked': True,
                                 'chain_ordinal': ordinal, 'global_ordinal': ordinal,
                                 'checked_at_utc': datetime.now(timezone.utc).isoformat(),
-                                'valid_until_utc': self.resource['valid_until_utc']}}
+                                'valid_until_utc': self.resource.get('valid_until_utc')}}
             return publish(self.directory / (request['reservation_id'] + '-reservation.json'), value)
 
     def seal_native(self, expected):
@@ -288,11 +272,10 @@ class OneTaskCaller:
             self.context(kwargs['thread_id'])
             if adapter.client is not client:
                 raise WorkflowError('caller client changed before dispatch')
-            deadline = min(self.resource['limits']['per_turn_seconds'],
-                           self.monotonic_deadline - time.monotonic())
-            if 'deadline_seconds' in kwargs:
-                deadline = min(deadline, kwargs['deadline_seconds'])
-            kwargs['deadline_seconds'] = deadline
+            durations = [self.resource['limits'].get('per_turn_seconds'), kwargs.get('deadline_seconds')]
+            if self.monotonic_deadline is not None:
+                durations.append(self.monotonic_deadline - time.monotonic())
+            kwargs['deadline_seconds'] = min((value for value in durations if value is not None), default=None)
         # Single Writer/Host serializes activities; no lock held during model call.
         return original(**kwargs)
 
@@ -346,10 +329,11 @@ class PhaseCaller(OneTaskCaller):
             config, verification, request = self.stages[engine.state.stage_id]
             self._select_stage(config, request)
             self.check()
-            if verification.followup_ref:
+            if verification.followup_ref or verification.stage_task_message is not None:
                 verification.followup_engine = engine
-            relay = CallerRelayVerification(self.host, self.task, self.caller_id, self.relay_pin)
-            engine.caller_relay_verification = engine.roles.caller_relay_verification = relay
+            if engine.soft_window_policy is not None:
+                relay = CallerRelayVerification(self.host, self.task, self.caller_id, self.relay_pin)
+                engine.caller_relay_verification = engine.roles.caller_relay_verification = relay
             engine.executor.native_admission = NativeExecutorAdmission(
                 self.host, self.task, self.caller_id, self.reserve_native, self.seal_native)
 
@@ -370,14 +354,16 @@ class PhaseCaller(OneTaskCaller):
 
 
 def _install_guards(host, caller, *, restart=None):
-    relay = host.require_caller_relay(task_id=caller.task, caller_id=caller.caller_id, source_provider=caller.relay_pin)
+    relay = None
+    if host.engine.soft_window_policy is not None:
+        relay = host.require_caller_relay(task_id=caller.task, caller_id=caller.caller_id, source_provider=caller.relay_pin)
     if restart is not None:
-        relay.restore_checkpoint(restart['relay'])
+        if relay is not None:
+            relay.restore_checkpoint(restart['relay'])
         if caller.checkpoint_snapshot() != restart:
             raise WorkflowError('original Caller evidence changed before checkpoint continuation')
     host.require_native_executor_admission(task_id=caller.task, caller_id=caller.caller_id,
                                          reserve=caller.reserve_native, seal=caller.seal_native)
-    host.engine._recovery_accounting = caller.recovery_snapshot
     adapter = host.engine.roles.adapter
     original = adapter.run_turn
     adapter.run_turn = lambda **kwargs: caller.run_turn(original, **kwargs)

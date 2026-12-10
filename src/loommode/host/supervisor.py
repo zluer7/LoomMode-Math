@@ -596,9 +596,7 @@ class SupervisorHost:
             pause = None
             if self._operator_paused and not (self._closing or self._failure or self.host.stop_requested):
                 pause = 'PENDING_JOIN' if self._pending or self._operation else 'JOINED'
-            active_hold = (state.last_result or {}).get('protected_selection_ref')
             return {"run_id": self.run_id, "binding": copy.deepcopy(self._binding),
-                "protected_selection_ref": active_hold,
                 'completed_stages': copy.deepcopy(self._completed_stages),
                 'soft_window': copy.deepcopy(self.host.windows.current),
                 "phase": 'PAUSED' if pause == 'JOINED' else self._phase, "runtime_alive": alive,

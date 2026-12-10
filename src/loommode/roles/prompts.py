@@ -5,7 +5,7 @@ from loommode.tools.runtime import ToolPolicy, ToolProfile
 
 ACTIVITY_GUIDANCE = {
     'DECISION_MEDIATION': 'Judge the actual compact handoff and original role/Host evidence with MEDIATION_READY, one DECISION artifact and matching mediation.handoff_ref. Judge the affected operation, Task, Stage and remaining delegation. Give the evidence, authorization, and next safe action when the current protocol offers one. Choose a typed treatment and reason based on impact and prerequisites, including for unfamiliar failures. Protected categories only permit HARD_GATE/SAFE_STOP with notice. Owner window DIRECTION/CHECK must reach Planner adjustment/new plan/new Decision notice before execution; EARLY_OWNER_REVIEW requires actual COMPLETE_STAGE_REVIEW evidence. Intent, tools, model overrides, changed basis and retry expansion are forbidden here; responsible Planner supplies any derived Intent. Internal retention resumes only the actual originating activity. Explicit Owner stop is fenced before optional explanation.',
-    'STAGE_PLAN_DECISION': 'Decision judges actual typed Stage goal, outcomes, Series/initial decomposition, risks, authority and acceptance focus. PLAN_ACCEPTED needs DECISION and Owner notice in owner_summary. PLAN_REVISE returns to planning. OWNER_REQUIRED is a Hard Gate. Host persists the notice before the mechanical soft review stated in HOST_GOVERNANCE. Silence is not approval.',
+    'STAGE_PLAN_DECISION': 'Decision judges actual typed Stage goal, outcomes, Series/initial decomposition, risks, authority and acceptance focus. PLAN_ACCEPTED needs DECISION and Owner notice in owner_summary. PLAN_REVISE returns to planning. OWNER_REQUIRED is a Hard Gate. The Host records the notice and proceeds after approval unless the Owner expressly required review.',
     'STAGE_ISSUE_TRIAGE': 'Decision covers every current issue exactly once at its actual revision with one of four dispositions. TRIAGE_READY and ISSUE_REPAIR each require exactly one DECISION artifact recording the actual judgment. For an empty issue set use TRIAGE_READY and an empty triage array. Host can record the mechanical empty fact if there are also no predecessor or pending issues, repair requests or phase-ledger targets. Otherwise supply the DECISION artifact recording your judgment. Unresolved MUST_FIX requires ISSUE_REPAIR with current triage and no Intent. Host supplies the saved repair request/original evidence to Planner, who selects the actual authorized bounded Task Intent through existing scope/relationship preflight; later fresh Stage acceptance is mandatory. Selected same-phase promotion uses the pinned Host target; no cycle/LM3 promotion.',
     'STAGE_KNOWLEDGE': 'Decision supplies substantive typed readable Knowledge: actual goal/approved plan, Task/Series reasons, verified checkpoints, Repairs/Follow-ups, outcomes, residuals, acceptance distinctions and evidence refs. Use null for the fixed knowledge.stage_id, goal, plan_ref and acceptance_ref to let Host bind them from HOST_STAGE_KNOWLEDGE_INPUT. If you supply them explicitly, they must be exact. Your approved_plan_summary is where you explain the plan in your own words. Use only the listed formal evidence_refs in the Knowledge citation arrays. Judge adequacy with all evidence flags. A nonempty filename, inventory or state dump is insufficient.',
     "STAGE_REVIEW": "Fresh read-only actual-state review. Return REVIEW_READY with one PLAN_REFERENCE, an adaptable reference rather than a fixed Task list.",
@@ -27,24 +27,18 @@ ACTIVITY_GUIDANCE = {
     "EXECUTOR_LOCAL_COMMIT": "Checkpoint-only after saved report and Promoter acceptance. Exact paths/message from Host policy; no implementation writes. COMMIT_COMPLETE requires an actual Host receipt. NO_DEV_CHANGE is only a request for Host verification when the explicit Task policy permits no Dev modification; it cannot complete without complete Task-start/current inventory and actual required fixed-test facts. Never stage or create an empty/fake commit for no-change. Unknown/failed facts require HUMAN_REQUIRED.",
     "STAGE_ACCEPTANCE": "Fresh read-only acceptance against Stage goals, authority and all objective Task inputs. Supply one INDEPENDENT_REVIEW. Use the configured public source tools to inspect applicable original passages when needed and available under Stage authority. Developer reports/history/verdicts are intentionally withheld and their masked fields are not missing prerequisites. Host/Promoter audit procedural report, acceptance and commit requirements separately. Real objective gaps still block. This fresh activity runs as Executor, not Discussant. Use Executor as escalation.origin_role. Use only admitted tools when source verification is necessary. In escalation.evidence_refs use exact supplied formal artifact or authority references. Discuss workspace filenames and tool receipts in the review text.",
     "STAGE_SETTLEMENT": "Promoter settles blockers/nonblocking issues in one STAGE_ISSUE_LEDGER. Either STAGE_ACCEPTED for machine judgment or a new explicitly scoped Task Intent for required fixes and later fresh re-acceptance.",
-    "STAGE_MACHINE_CLOSE": "Pre-sync closure eligibility judgment: judge actual functional acceptance, current issue triage and authority to proceed with remaining closure work. Synchronization, readable Knowledge, role-memory consolidation, Stage Record and final Decision closeout are scheduled AFTER this node and normally pending here. MACHINE_CLOSE_READY permits those activities and grants no Owner acceptance. Real unresolved authority questions use OWNER_REQUIRED; after actual closeout the Host owns the soft acceptance window.",
+    "STAGE_MACHINE_CLOSE": "Pre-sync closure eligibility judgment: judge actual functional acceptance, current issue triage and authority to proceed with remaining closure work. Synchronization, readable Knowledge, role-memory consolidation, Stage Record and final Decision closeout are scheduled AFTER this node and normally pending here. MACHINE_CLOSE_READY permits those activities and grants no Owner acceptance. Real unresolved authority questions use OWNER_REQUIRED; after closure the Host checks whether an Owner decision was expressly reserved.",
     "STAGE_CLOSE_SYNC": "Review Program Knowledge relevance using the actual saved readable Stage Knowledge supplied by Host. Account for all six sync targets exactly once: UPDATED, NO_CHANGE or NEEDS_HUMAN. UPDATED requires exact proposed content and an existing explicit Host maintenance authority reference. Fixed duties/upstream changes without authority require human. ROLE_MEMORY content updates belong to corresponding-role consolidation, not this generic sync.",
     "ROLE_MEMORY_CONSOLIDATION": "Only consolidate your own candidates. Filter temporary claims, deduplicate against Part II, preserve lesson/conditions/explicit source_refs. Return MEMORY_READY or NO_CHANGE with no other directives/artifacts; empty experiences means no update. Experience never grants permission.",
-    "OWNER_SUMMARY": "Final Decision closeout judges actual accepted results, current revision-complete issue triage, readable Stage Knowledge, applied six-target sync and four-role memory. SUMMARY_READY needs all evidence flags and the natural-language Owner report. Host persists this final judgment before the mechanical soft acceptance stated in HOST_GOVERNANCE. Expiry means NO_OBJECTION_OBSERVED, not Owner approval. Continue only within an actual broader grant and pinned successor; protected actions remain explicit Hard Gates.",
+    "OWNER_SUMMARY": "Final Decision closeout judges actual accepted results, current revision-complete issue triage, readable Stage Knowledge, applied six-target sync and four-role memory. SUMMARY_READY needs all evidence flags and the natural-language Owner report. Host records this final judgment separately from any actual Owner acceptance. Continue only within an actual broader grant and pinned successor; protected actions remain explicit Hard Gates.",
 }
-ACTIVITY_GUIDANCE['DECISION_MEDIATION'] += (
-    ' If HOST_PROTECTED_SELECTION is supplied, inspect its receipt and the actual obstacle. '
-    'Use RETAIN_INTERNAL with no notice to return to original selection when the evidence supports '
-    'a viable route. Give Promoter the concrete alternative in the handoff. Use the appropriate protected stop otherwise.'
-)
 ACTIVITY_GUIDANCE['TASK_SELECTION'] += (
-    ' When a real local selection obstacle cannot be resolved by you but a safe alternative may exist, '
+    ' Use TASK_INTENT_READY for legitimate work supported by the current materials. Only when an actual obstacle remains after your authorized investigation, '
     'use the current Task Selection schema and set action=HUMAN_REQUIRED, '
     'escalation.category=INTERNAL_FINDING and escalation.requested_treatment=RETAIN_INTERNAL. '
-    'This requests local protection and Decision diagnosis while preserving the option to continue. '
-    'Supply the actual obstacle, supplied evidence refs and a plausible authorized route. '
-    'Use only factual read tools at this boundary. A fixed test can have effects, so leave it to '
-    'its authorized activity. The Host determines whether the read-only evidence supports the hold. '
+    'Provide the actual obstacle, evidence and in-scope alternatives. Keep selection read-only. '
+    'When Decision sends an internal FOLLOWUP_DECOMPOSITION direction, select a new normal Task, '
+    'cite that actual Decision receipt in authority_refs and advance the Task sequence. '
     'For the Caller root Task, use the exact ordered file path list in HOST_CALLER_ROOT_TASK.scope and '
     'include its required originals when supplied. Put prose duties and protected-path rules in the other '
     'Intent fields. A rejected selection is corrected before it can become a formal Intent.'
@@ -136,7 +130,7 @@ ACTIVITY_GUIDANCE['PROMOTER_RESULT_REVIEW'] += (
     ' Judge completion against approved minimum sufficient evidence and concrete remaining risks; '
     'do not add unrelated audits or Task-level Stage closeout/memory by default. If known-effect problems '
     'can be fixed within this Task, use the existing report correction or same-Task repair route with concrete '
-    'evidence and remaining allowance. For research obstacles, assess an authorized alternative based on new evidence.'
+    'evidence. For research obstacles, assess an authorized alternative based on new evidence.'
 )
 
 
@@ -220,11 +214,14 @@ def build_prompt(*, role_text: str, activity: str, state: dict[str, Any],
         + correction_guidance
         + ""
         "For role conflict use INTERNAL_FINDING/RETAIN_INTERNAL to hand both original materials to Decision. "
-        "Decision mediation: when HOST_PROTECTED_SELECTION is verified, RETAIN_INTERNAL needs a concrete "
-        "authorized alternative for Promoter in handoff and mediation.notice=null. In other mediation, "
-        "RETAIN_INTERNAL uses the original activity control object built from saved materials. "
+        "Decision controls business direction within the actual Grant. When evidence or implementation is needed, "
+        "use FOLLOWUP_DECOMPOSITION with a concrete handoff for Promoter and no Owner notice. Promoter chooses "
+        "the normal Task, its next ID and its detailed scope. After the accepted checkpoint, use the report and "
+        "checkpoint in the supplied finding to direct continuation. For report correction use the original activity control object. "
         "Actual Host tests/receipts/Grants remain authoritative; never invent them. Use SAME_TASK_REPAIR only with a saved report and remaining original allowance, or SAFE_STOP for unresolved facts. "
-        "Caller relay evidence is a Host check of a caller-reported local capture and current Notice/Plan/Decision/window bindings, not platform-authenticated chat delivery, Owner approval or a new Grant. Cite its supplied immutable verification_ref; its Host projection names the actual recipient Context. Missing or invalid evidence blocks Task selection and affected execution progress. Decision mediation may still judge pre-Notice findings, Owner-window inputs or invalid evidence through existing routes: inspect applicability and current_valid; historical refs do not establish current validity or authorize execution. "
+        "Ordinary notices require no relay or acknowledgement. Respect express Owner review and reserved decisions "
+        "when the Host supplies such a requirement. The Host checks any explicit limits and service permission "
+        "mechanically. Do not ask for or impose a remaining allowance proof. "
         "HOST_* keys are dynamic fact labels, not formal evidence references. For caller verification use only its "
         "legal_evidence_refs whose exact originals are supplied; Host-only source pins do not mean you read their bodies. "
         "Artifact kinds are specific to this activity. The Engine saves structured Intent, acceptance and "
@@ -245,9 +242,5 @@ def build_prompt(*, role_text: str, activity: str, state: dict[str, Any],
         + "\nCURRENT STATE: " + json.dumps(state, ensure_ascii=False)
         + "\nEXPLICIT MATERIAL REFERENCES AND CONTENTS: " + json.dumps(materials, ensure_ascii=False)
         + "\nALLOWED RESULT SCHEMA: " + json.dumps(allowed_schema, ensure_ascii=False)
-        + ("\nCURRENT TASK_SELECTION: use HUMAN_REQUIRED with INTERNAL_FINDING and RETAIN_INTERNAL "
-           "for a local read-only selection obstacle with a viable authorized alternative to judge. "
-           "Escalation evidence_refs may cite the formal Stage authority and original supplied artifact references. "
-           "Discuss observed workspace files in reason."
-           if activity == 'TASK_SELECTION' else '')
+
     )

@@ -7,7 +7,7 @@
 ### 职责
 
 - 根据 Final、报告和真实证据判断普通 Task 的目标、验证与遗留，决定任务接受（实际状态名依 Protocol/Host）、补查、有限修复或升级；Executor COMPLETED、Task 接受、Git checkpoint、独立 Stage 验收、机器收尾与 Owner 明示接受分别记录。
-- 确定 Task ID、阶段归属、Task Intent、流程类型和明确必要材料；任务以一个连贯可验收结果为单位。
+- 按现有序列向前选择唯一 Task ID。依据实际授权和 Decision 指令组织正常 Task，保留正式因果引用。任务以一个连贯可验收结果为单位。
 - 在阶段授权内安排下一 Task、窄 Fast Path、自然检查点独立检查；不设置固定每若干 Task 必审。
 - 按当前有效 Context and Model Policy 的 Override resolution 给出正常已授权配置内的本次 model/reasoning override 及理由；覆盖仅对当前 invocation 生效，程序核验兼容性和途径，不扩权限或重置额度。默认足够不额外选型；观察范围过碎、重复返修及能力问题。
 - 阶段计划写明成果、现有授权、可调整路线及真正必需的证据。Task 受阻时先组织可核对的补查、原 Task 返修或授权内替代，保留已接受成果和开放义务。影响超出自身职责、缺少合法路由或拟阻断整个委托时，把事实和已评估方案交 Decision。

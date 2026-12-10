@@ -129,6 +129,7 @@ class NativeExecutorAdmissionTests(unittest.TestCase):
         cv=CallerVerification(self.config,self.scene.engine.authority,self.scene.executor.task_policies)
         self.scene.engine.caller_verification=self.scene.engine.roles.caller_verification=cv
         self.scene.engine.roles.caller_verification_authorities=self.scene.engine.authority
+        self.scene.engine.soft_window_policy = SimpleNamespace(seconds=lambda engine, node: 10.0)
         self.clock=100.;self.callbacks=[]
         def schedule(delay,callback):self.callbacks.append(callback);return SimpleNamespace(cancel=lambda:None)
         self.host=DecisionHost(DecisionEntry(self.scene.projection()),self.scene.engine,allow_progress=True,
@@ -392,7 +393,6 @@ class PublicNativeAdmissionAssemblyTests(unittest.TestCase):
             +'CANONICAL_FACTORY_API=1\ndef create_host(*,canonical_context):\n'
             +f'    supervisor=assemble({str(fixture.config)!r},expected_sha256={sha(fixture.config)!r},canonical_context=canonical_context)\n'
             +f'    caller=PUBLIC_CALLERS[{key!r}]\n'
-            +"    supervisor.host.require_caller_relay(task_id='FX-A1-A0',caller_id='fixture-trusted-caller',source_provider=lambda:caller.capture_pin)\n"
             +"    caller.admission=supervisor.host.require_native_executor_admission(task_id='FX-A1-A0',caller_id='fixture-trusted-caller',reserve=caller.reserve,seal=caller.seal)\n"
             +'    return supervisor\n',encoding='utf-8')
         binding={'schema_version':1,'project':'FX','stage_id':'FX-A1','workspace':str(repo),'stage_authorization_ref':'owner',
@@ -415,23 +415,10 @@ class PublicNativeAdmissionAssemblyTests(unittest.TestCase):
             script=normal_script();script[2][1]['intent']['authority_refs']+=['approved-resources','resource-supplement']
             scripted=PublicAdmissionStopAdapter(script);scripted.registry=original.registry
             engine.roles.adapter=engine.executor.adapter=scripted
-            clock=[100.];callbacks=[]
-            host.windows.clock=lambda:clock[0]
-            def schedule(delay,callback):callbacks.append(callback);return SimpleNamespace(cancel=lambda:None)
-            host.windows.scheduler=schedule
             try:
-                from loommode.workflow.failure_evidence import failure_evidence
-                def observe_error(exc):
-                    print('SYNTHETIC_PUBLIC_FIXTURE_ORIGINAL_CAUSE: '+type(exc).__name__+': '+str(exc))
-                    return failure_evidence(exc)
-                with patch('loommode.workflow.engine.failure_evidence',side_effect=observe_error):host.advance(4)
-                state=engine.state
-                caller.capture_pin=put(fixture.root/'public-relay.json',{'origin':'CALLER_LOCAL_NOTICE_RELAY_CAPTURE',
-                    'project':'FX','stage_id':'FX-A1','task_id':'FX-A1-A0','workspace':str(repo.resolve()),'caller_id':'fixture-trusted-caller',
-                    'notice_ref':state.stage_notice_ref,'plan_ref':state.stage_plan_ref,'decision_ref':state.stage_plan_decision_ref,
-                    'window':copy.deepcopy(host.windows.current),'relayed_at_utc':datetime.now(timezone.utc).isoformat(),
-                    'valid_until_utc':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat(),'owner_notice_relayed':True,'owner_accepted':False})
-                host.process_windows();clock[0]=1900.;callbacks[0]();host.process_windows();host.advance(5)
+                host.advance(9)
+                self.assertIsNone(host.windows.current)
+                self.assertEqual(engine.state.soft_window_events, [])
                 self.assertEqual(engine.state.current_node,'DECISION_MEDIATION')
                 calls=[c for c in scripted.prompts if '\nACTIVITY: EXECUTOR_IMPLEMENT\n' in c['prompt']]
                 self.assertEqual(len(calls),1);self.assertEqual(caller.reserve_calls,1);self.assertEqual(caller.seal_calls,1)
@@ -439,7 +426,7 @@ class PublicNativeAdmissionAssemblyTests(unittest.TestCase):
                 captured={'factory':factory.read_text(encoding='utf-8'),'binding':binding,'actual_grant':engine.grant().as_dict(),
                     'actual_registered_type':type(client.supervisor).__name__,'actual_host_type':type(host).__name__,
                     'prepared_native_prompt':calls[0]['prompt'],'actual_context':scripted.registry.get(calls[0]['thread_id']).as_dict(),
-                    'caller_ledger':load(caller.ledger),'clock':'Explicit synthetic monotonic window fixture, not a real 1800-second Smoke.'}
+                    'caller_ledger':load(caller.ledger),'clock':'Ordinary public assembly advances without a review timer.'}
             finally:
                 # Dispose only the explicit transport double's metadata. Restore
                 # and close the original unconnected production Adapter through

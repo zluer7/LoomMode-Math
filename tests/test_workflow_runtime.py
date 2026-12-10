@@ -67,6 +67,16 @@ class CommitRuntimeTests(unittest.TestCase):
         with self.assertRaises(LoomModeError):
             self.runtime.configure_task(replace(policy(self.repo), readable_paths=("calc.py", "test_calc.py", "unknown.py")))
 
+    def test_task_runtime_uses_the_stage_checkpoint_message_template(self):
+        stage = replace(policy(self.repo), commit_messages=("[{task_id}] exact commit",))
+        runtime = BoundedToolRuntime(stage)
+        narrowed = policy(self.repo)
+        runtime.configure_task(narrowed, task_binding={"task_id": "FX-A1-A0"})
+        self.assertEqual(runtime.policy.commit_messages, ("[FX-A1-A0] exact commit",))
+        with self.assertRaisesRegex(LoomModeError, "checkpoint exceeds stage grant"):
+            runtime.configure_task(replace(narrowed, commit_messages=("[FX-A1-A0] different message",)))
+        self.assertEqual(runtime.policy, narrowed)
+
     def test_read_only_cannot_get_commit_permission_or_write(self):
         runtime = BoundedToolRuntime(policy(self.repo, ToolProfile.READ_ONLY_REVIEW))
         with self.assertRaises(LoomModeError):

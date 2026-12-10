@@ -23,8 +23,9 @@ def _schedule(delay, callback):
 class SoftWindows:
     def __init__(self, host, *, clock=time.monotonic, scheduler=_schedule, test_durations=None):
         self.host, self.clock, self.scheduler = host, clock, scheduler
-        self.durations = (1800.0, 3600.0) if test_durations is None else tuple(test_durations)
-        if len(self.durations) != 2 or any(type(v) not in {int, float} or not math.isfinite(v) or v < 0 for v in self.durations):
+        self.durations = None if test_durations is None else tuple(test_durations)
+        if self.durations is not None and (len(self.durations) != 2 or any(
+                type(v) not in {int, float} or not math.isfinite(v) or v < 0 for v in self.durations)):
             raise WorkflowError('explicit bounded test window durations required')
         self.run_id = 'T' + uuid4().hex
         self.epoch = 0
@@ -39,6 +40,12 @@ class SoftWindows:
         node = Node(state.current_node)
         if node not in WINDOW_NODES or self.host.stop_requested:
             return
+        if self.durations is not None:
+            duration = self.durations[0 if node == Node.SOFT_REVIEW_WAIT else 1]
+        else:
+            duration = engine.soft_window_seconds(node)
+        if duration is None:
+            return
         guard = getattr(self.host, '_assert_input_effects_known', None)
         if guard:
             guard()
@@ -47,8 +54,6 @@ class SoftWindows:
         if self.current and (self.current['stage_id'], self.current['notice_ref']) == (state.stage_id, ref):
             return
         self.cancel()
-        duration = (engine.soft_window_seconds(node) if getattr(engine, 'soft_window_policy', None) is not None
-                    else self.durations[0 if node == Node.SOFT_REVIEW_WAIT else 1])
         event = {'origin': 'HOST_SOFT_WINDOW_EXPIRY', 'run_id': self.run_id, 'stage_epoch': self.epoch,
                  'stage_id': state.stage_id, 'window_id': 'S' + uuid4().hex,
                  'notice_ref': ref, 'node': node.value, 'deadline': self.clock() + duration,

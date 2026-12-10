@@ -72,9 +72,9 @@ fresh venv; checkout entry/test imports to this candidate's `src`, never old Dev
 
 The later actual Owner instruction must identify the device/project, a new
 Stage/one Task/caller, precise files, fixed tests, existing subscription route,
-finite call/per-turn/total-time limits, expiry, legitimate notice relay, zero
-additional direct-charge ceiling, permitted directories and stop conditions.
-No Git commit/merge/push or public release is granted by these examples.
+any specifically authorized resource limits or human review, the existing
+subscription without new charges, and the actual permitted directories.
+The examples describe first-use fixtures and do not confer Git or publication rights.
 
 Create **new disjoint existing** Workspace, Records, Runtime and Original Inputs
 directories; create a separate absent Generated Inputs target. Use a new tuple,
@@ -114,9 +114,8 @@ are distinct independently supplied pinned originals. The resource file is an
 exact machine transcription of that later actual permission, not automatically
 generated approval; preserve the original message next to it for human review.
 Its fixed refs are `owner-original`, `resource-supplement`, `prepared-inputs`.
-Select a finite window long enough for the normal30-minute wait (example upper
-bounds12turns/240seconds/7200total seconds are suggestions, never a grant).
-Use timezone-aware authorized/expiry timestamps; the helper never extends them.
+Use an empty limits object and omit expiry and human review for an ordinary delegation.
+Record limits or review only from actual authorization. Use timezone-aware timestamps.
 
 Locate the actual unlinked Codex executable and pin raw bytes. Query its version
 only under the approved environment. Confirm legitimate installed sign-in/model

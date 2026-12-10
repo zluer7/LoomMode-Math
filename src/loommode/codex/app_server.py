@@ -596,10 +596,11 @@ class AppServerClient:
     ) -> RawTurnResult:
         started = time.monotonic()
         duration = kwargs["deadline_seconds"]
-        if not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration <= 0:
-            raise LoomModeError(ErrorCategory.CONFIG_ERROR, "finite positive turn deadline required")
-        deadline = started + duration
-        with self._locked(self._request_lock, deadline):
+        if duration is not None and (not isinstance(duration, (int, float))
+                                     or not math.isfinite(duration) or duration <= 0):
+            raise LoomModeError(ErrorCategory.CONFIG_ERROR, "invalid explicit turn deadline")
+        deadline = math.inf if duration is None else started + duration
+        with self._locked(self._request_lock, min(deadline, started + 60)):
             self.assert_usable()
             if self._active_turn:
                 raise LoomModeError(ErrorCategory.CONFIG_ERROR, "another app-server turn is active")
@@ -642,7 +643,7 @@ class AppServerClient:
         model: str,
         effort: str,
         output_schema: dict[str, Any],
-        deadline_seconds: float,
+        deadline_seconds: float | None,
         sandbox_policy: dict[str, Any] | None = None,
         environments: list[dict[str, Any]] | None = None,
     ) -> RawTurnResult:
@@ -728,7 +729,7 @@ class AppServerClient:
         # so a later close duration cannot be mistaken for the model deadline.
         evidence['transport_timing'] = {
             'wait_phase': state.wait_phase,
-            'deadline_seconds': state.deadline - state.started,
+            'deadline_seconds': state.deadline - state.started if math.isfinite(state.deadline) else None,
             'elapsed_before_diagnosis_ms': max(0, round((time.monotonic() - state.started) * 1000)),
             'turn_start_sent_or_uncertain': state.start_sent,
             'turn_start_acknowledged': state.turn_id is not None}

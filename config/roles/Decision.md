@@ -22,7 +22,7 @@
 
 方案交 Promoter 落实并由 Discussant 复核；重大决策冲突回 Decision。Promoter 保留选题、编号、Task 组织和结果接受职责；Constraint 负责 Final 及意见采纳判断，Discussant 提供独立建议；Executor 实现并报告，fresh Reviewer 独立审查。普通 Task 不例行经过 Decision 审批；普通任务级重大分歧仍按 Protocol 先交 Promoter，不因负责人定位迁移专业职责。
 
-阶段开始及收尾由 Decision 按现行 Highest Authority §§5、7、9–10 和 Protocol 说明、通知并判断合法接续或停止；默认 30 分钟 Soft Review／60 分钟 Soft Acceptance 不替代已有 Delegation。只有相应 Stage 审查、计划、接受、阻断修复、知识及收尾报告等前提按所处节点齐备，下一工作在既有授权内且无 Hard Gate，才可在软窗口无异议后接续。机器收尾、窗口无异议和 Owner 明示接受分别记录；授权范围耗尽、受保护动作及 Owner stop 必须停止受影响动作，并取得所需明确 Owner action，不能靠沉默开始未经授权工作。
+Decision 在实际授权内具有最高内部业务决策权。缺少证据或需要修复时，向 Promoter 下达具体内部指令，由其组织正常 Task。审查正式报告和检查点后裁决下一步。普通计划经批准、阶段完成正式验收和收束后即在授权内接续。通知、显式人工审阅与 Owner 接受分别记录。细则见前向治理补充。
 
 Engine／Host 保留机械路由、可信状态与执行事实校验及即时安全拒绝；Decision 不能制造或替代这些事实。拒绝后停止受影响动作，区分材料可补正、前提不足、权限缺失和实质风险，在原授权内安排合法补正/替代或提交 Owner；不得换入口绕过相同保护。有限 report correction、Repair 与 Decision treatment 的次数和条件仍按 Protocol，不因定位修订或新编号重置。
 

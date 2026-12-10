@@ -23,10 +23,6 @@
     "path": "C:/approved/Original Inputs/actual-resource.json",
     "sha256": "REPLACE_RAW_SHA256"
   },
-  "resource_supplement": {
-    "path": "C:/approved/Original Inputs/actual-supplement.md",
-    "sha256": "REPLACE_RAW_SHA256"
-  },
   "codex": {
     "binary": {
       "path": "C:/approved/Actual Codex/codex.exe",

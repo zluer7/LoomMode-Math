@@ -8,7 +8,7 @@ import sys
 from time import monotonic, sleep
 
 from agent_test_setup import prepare, pin, put
-from loommode.host.bootstrap import _binary, _output_path, _pinned
+from loommode.host.bootstrap import CallerVerification, _binary, _output_path, _pinned
 from loommode.host.canonical import main as canonical
 from loommode.workflow.errors import WorkflowError
 from loommode.workflow.governance import stage_tuple
@@ -22,23 +22,26 @@ def read_json(path):
 
 
 def check_intake(intake, profile):
-    required = {'stage_id', 'owner_source', 'authorized_at_utc', 'valid_until_utc', 'limits',
-                'review_seconds', 'acceptance_seconds', 'local_commit_authorized'}
-    if set(intake) != required or intake['local_commit_authorized'] is not True:
+    required = {'stage_id', 'owner_source', 'authorized_at_utc', 'local_commit_authorized'}
+    windows = {'review_seconds', 'acceptance_seconds'}
+    optional = {'valid_until_utc', 'limits'} | windows
+    if (not required <= set(intake) <= required | optional
+            or intake['local_commit_authorized'] is not True
+            or set(intake) & windows not in (set(), windows)):
         raise WorkflowError('explicit written-proof authority and local result checkpoint permission required')
     _pinned(intake['owner_source'])
     if set(profile) != {'codex', 'python'}:
         raise WorkflowError('trusted profile must pin Python and configure an existing Codex installation')
     python = _binary(profile['python'])
-    start = datetime.fromisoformat(intake['authorized_at_utc'])
-    end = datetime.fromisoformat(intake['valid_until_utc'])
-    if not start <= datetime.now(timezone.utc) < end:
-        raise WorkflowError('original authorization is not currently valid')
-    if (end - start).total_seconds() > intake['limits']['total_seconds']:
-        raise WorkflowError('authorization dates exceed the declared duration')
+    limits = intake.get('limits', {})
+    CallerVerification.validate_limits(limits)
+    try:
+        CallerVerification.expiry({**intake, 'limits': limits})
+    except (TypeError, ValueError, OverflowError) as error:
+        raise WorkflowError('original authorization is not currently valid') from error
     for key, cap in (('review_seconds', 1800), ('acceptance_seconds', 3600)):
-        if type(intake[key]) is not int or not 1 <= intake[key] <= cap:
-            raise WorkflowError('explicit bounded window duration required')
+        if key in intake and (type(intake[key]) is not int or not 1 <= intake[key] <= cap):
+            raise WorkflowError('invalid explicitly requested owner window')
     return python
 
 
@@ -81,8 +84,8 @@ def prepare_project(directory, problem, intake, profile):
     stage_path.write_text(
         f'# {stage_id} written mathematical proof\n\n'
         'Use problem.md as the sole frozen original. Preserve scope and assumptions.\n'
-        f'Plan one NORMAL Task {task_id} with exact scope ["proof.md"]. Include owner-stage, approved-resources '
-        'and resource-supplement in the original Intent.authority_refs. Use only the admitted Host writer.\n'
+        f'Plan a NORMAL Task {task_id} with exact scope ["proof.md"]. Cite owner-stage and any original '
+        'authority references supplied by the Host for the Intent. Use only the admitted Host writer.\n'
         'Write a clear original proof with headings ## Statement, ## Proof and ## Scope and limitations. '
         'Explicitly record any unresolved obligation and never claim a result beyond your evidence. '
         'Run the fixed frozen-input/report-structure test. Its success does not check mathematics. '
@@ -92,22 +95,23 @@ def prepare_project(directory, problem, intake, profile):
     stage = pin(stage_path)
     subject = {'project': parts[0], 'stage_id': stage_id, 'task_id': task_id,
                'caller_id': stage_id + '-coordinator', 'workspace': str(workspace)}
-    supplement = put(inputs / 'resource-supplement.json', {
-        'origin':'TRUSTED_COORDINATOR_CONSUMPTION_RECORD', 'owner_source':intake['owner_source'],
-        'scope':'one independent written-proof Stage', 'limits':intake['limits'],
-        'valid_until_utc':intake['valid_until_utc']})
+    limits = intake.get('limits', {})
+    expiry = {key: intake[key] for key in ('valid_until_utc',) if key in intake}
     resource = put(inputs / 'resource.json', {**subject, 'origin':'OWNER_APPROVED_RESOURCE_AUTHORIZATION',
         'route':'existing_chatgpt_subscription_codex_app_server', 'owner_source_ref':'owner-original',
-        'supplement_ref':'resource-supplement', 'preparation_ref':'prepared-inputs',
-        **{key:intake[key] for key in ('limits','authorized_at_utc','valid_until_utc')}})
-    timing = put(inputs / 'timing.json', {'origin':'OWNER_STAGE_SOFT_WINDOWS', 'scope_grant_ref':'owner-stage',
-        'scope_grant_sha256':stage['sha256'], **{key:intake[key] for key in ('review_seconds','acceptance_seconds')}})
+        'preparation_ref':'prepared-inputs',
+        'limits':limits, 'authorized_at_utc':intake['authorized_at_utc'], **expiry})
+    timing = {}
+    if 'review_seconds' in intake:
+        timing['soft_window_policy'] = put(inputs / 'timing.json', {
+            'origin':'OWNER_STAGE_SOFT_WINDOWS', 'scope_grant_ref':'owner-stage',
+            'scope_grant_sha256':stage['sha256'], **{key:intake[key] for key in ('review_seconds','acceptance_seconds')}})
     request = put(inputs / 'request.json', {**subject, 'records_root':str(records), 'runtime_root':str(runtime),
         'records_tuple':list(parts), 'owner_source':intake['owner_source'], 'stage_authority':stage,
-        'resource_authorization':resource, 'resource_supplement':supplement,
-        'local_commit_authorized':True, 'soft_window_policy':timing, 'codex':profile['codex'],
+        'resource_authorization':resource,
+        'local_commit_authorized':True, **timing, 'codex':profile['codex'],
         'policy':{'readable':['problem.md','proof.md'], 'writable':['proof.md'], 'stageable':['proof.md'],
-                  'commit_messages':[f'[{task_id}] Record verified proof'], 'allow_no_dev_change':False,
+                  'commit_messages':['[{task_id}] Record verified proof'], 'allow_no_dev_change':False,
                   'tests':[{'test_id':'proof-report', 'argv':[str(python),'-I','-B','fixed_check.py'],
                             'cwd':'.', 'timeout_seconds':45}]}})
     return prepare(Path(request['path']), inputs / 'Binding', activate=True,
@@ -194,7 +198,9 @@ def register_notice(binding, relay_id):
     caller = json.loads(caller_input)
     _, resource_body = _pinned(config['authorities'][caller['resource_ref']])
     resource = json.loads(resource_body)
-    capture = {key:resource[key] for key in ('project','stage_id','task_id','workspace','caller_id','valid_until_utc')}
+    capture = {key:resource[key] for key in ('project','stage_id','task_id','workspace','caller_id')}
+    expiry = CallerVerification.expiry(resource)
+    capture['valid_until_utc'] = expiry.isoformat() if expiry is not None else None
     capture.update(origin='CALLER_LOCAL_NOTICE_RELAY_CAPTURE', notice_ref=window['notice_ref'],
                    plan_ref=notice['plan_ref'], decision_ref=notice['decision_ref'],
                    window=window,
