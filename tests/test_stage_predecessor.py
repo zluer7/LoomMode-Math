@@ -28,6 +28,28 @@ from tests.workflow_support import mediation, response
 
 
 class StagePredecessorTests(unittest.TestCase):
+    def test_final_decision_uses_verified_scope_without_resending_delegation_history(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scene = NoChangeScene(directory)
+        history = {f'receipt-{i}': 'cumulative trace ' * i for i in range(1, 400)}
+        facts = {'scope': 'MAJOR_PHASE', 'continuing': True, 'steps': 399,
+                 'persistence': {'verification': 'VERIFIED', 'references': list(history), 'error': None}}
+        scene.engine.host_continuation_facts = lambda: (facts, history)
+
+        def closeout_materials():
+            return scene.engine._materials(scene.engine.state, Node.OWNER_SUMMARY)
+
+        materials = closeout_materials()
+        self.assertTrue(set(materials).isdisjoint(history))
+        self.assertEqual(json.loads(materials['HOST_CONTINUATION_FACTS']), {
+            'scope': 'MAJOR_PHASE', 'continuing': True, 'steps': 399,
+            'persistence': {'verification': 'VERIFIED', 'latest_ref': 'receipt-399', 'receipt_count': 399},
+        })
+        self.assertEqual(facts['persistence']['references'], list(history))
+        facts['persistence']['verification'] = 'UNVERIFIED'
+        with self.assertRaisesRegex(WorkflowError, 'continuation evidence is unverified'):
+            closeout_materials()
+
     def test_independent_stage_acceptance_inherits_only_configured_public_source_permission(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scene = NoChangeScene(directory, native=True)

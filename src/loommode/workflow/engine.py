@@ -624,11 +624,17 @@ class WorkflowEngine:
         if node == Node.OWNER_SUMMARY:
             provider = getattr(self, 'host_continuation_facts', None)
             if provider:
-                facts, receipts = provider()
-                if facts and facts['persistence']['verification'] != 'VERIFIED':
-                    raise WorkflowError('final Decision continuation evidence is unverified')
+                facts, _ = provider()
+                if facts:
+                    persistence = facts['persistence']
+                    if persistence['verification'] != 'VERIFIED' or not persistence['references']:
+                        raise WorkflowError('final Decision continuation evidence is unverified')
+                    # Host verifies the complete history. Final Decision uses the current facts
+                    # and business evidence without retransmitting every cumulative trace.
+                    facts = {**facts, 'persistence': {'verification': persistence['verification'],
+                        'latest_ref': persistence['references'][-1],
+                        'receipt_count': len(persistence['references'])}}
                 materials['HOST_CONTINUATION_FACTS'] = json.dumps(facts, ensure_ascii=False)
-                materials.update(receipts)
             materials['HOST_FINAL_CLOSE_FACTS'] = json.dumps({'issues': state.stage_issues, 'triage': state.issue_triage,
                 'grant': state.active_grant, 'soft_window_events': state.soft_window_events,
                 'mediation_refs': self._refs(state, 'DECISION_HANDOFF'),
