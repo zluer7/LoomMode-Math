@@ -93,27 +93,26 @@ files in readable paths and preserve the fixed test bytes. The task starts with
 the actual files/clean Git inventory, not a claimed success. No seed code or
 synthetic test result grants acceptance.
 
-Save the actual later Owner message as an immutable original file. Supply a
-separate actual Owner Stage Authority and resource supplement. The Stage Authority
-must instruct the real planning/selection roles to use the one approved Task,
-scope, goal and fixed test; require original `approved-resources` and
-`resource-supplement` authority refs in Task Intent and all necessary originals
-downstream. Preserve the normal fresh Stage review, Decision plan/notice, actual
-30-minute review window, Draft/Discussant/Final and necessary fresh checks.
+Save the actual later Owner message as an immutable original file. Pin the actual
+Stage Authority and the current subscription-route record. Describe the approved
+scope, goal and fixed test. Cite the Stage Authority and other originals needed
+for the Task. Supply a resource supplement only when separately authorized.
+Decision plan approval lets an ordinary delegation proceed to selection.
+Preserve Draft/Discussant/Final and fresh independent review.
 Explicitly distinguish model-visible current native admission facts from the
 post-prompt Host-only seal: the model must not pretend to read its own later seal.
 Require actual native fixed-test receipt, report and original Promoter Result Gate.
 Stop at COMMIT_AUTHORIZATION with Git false; do not complete Stage acceptance by
-inventing Owner events. Normal Stage acceptance/60-minute closeout remains separate.
+inventing Owner events. Internal Stage acceptance and explicit Owner acceptance are distinct.
 
 Use `config/agent_test_request.example.json` and
 `config/agent_test_resource.example.json` as **invalid placeholder schemas**.
 Replace every placeholder only from actual paths, hashes and later authorization.
-`owner_source`, `stage_authority`, `resource_authorization`, `resource_supplement`
-are distinct independently supplied pinned originals. The resource file is an
-exact machine transcription of that later actual permission, not automatically
-generated approval; preserve the original message next to it for human review.
-Its fixed refs are `owner-original`, `resource-supplement`, `prepared-inputs`.
+Pin `owner_source`, `stage_authority` and `resource_authorization` separately.
+When applicable, pin the separately supplied `resource_supplement`.
+The resource file transcribes actual subscription authorization. Preserve the
+original message alongside it. The resource record references `owner-original`
+and `prepared-inputs`, with `resource-supplement` only when present.
 Use an empty limits object and omit expiry and human review for an ordinary delegation.
 Record limits or review only from actual authorization. Use timezone-aware timestamps.
 
@@ -197,11 +196,10 @@ unrelated update is not completion. Never queue an unbounded advance loop or
 use `resume`/`run` in manual mode. Do not invoke Engine/finite Host directly while
 the original Supervisor retains ownership.
 
-Keep the normal Stage/Notice/relay checks below. During `SOFT_REVIEW_WAIT`, the
-specified single advance captures/verifies the actual relay without model
-dispatch. The real 1800-second timer must still expire naturally. In manual
-mode that event records expiry but does not dispatch Task Selection; after
-checking the actual event and current state, explicitly advance one step again.
+Ordinary plan approval has no waiting or mandatory notice relay. When Owner
+expressly requires a review window, the advance during `SOFT_REVIEW_WAIT` can
+verify its actual relay without model dispatch. Advance the manual delegation
+after the original window completes and the Host reports `TASK_SELECTION`.
 
 After the joined `PROMOTER_RESULT_REVIEW`, read and hash-check its registered
 `ACCEPTANCE` with `action=TASK_ACCEPTED`. When the resulting node is
@@ -216,12 +214,13 @@ loading that State to resume later.
 The original Commit Gate remains mandatory. Explicitly advancing into it without
 the grant is refused and can leave `FAILED/UNKNOWN_EFFECTS`; do not use that
 failure as the intended stop. There is no public canonical frame that hot-grants
-Git permission, and bootstrap refuses a true local-commit flag. Plan approval,
+Git permission. A separately authorized bootstrap can bind an exact Git policy. Plan approval,
 Owner notice acknowledgement, wait/advance and model text are not commit grants.
 Future Git work requires its own actual authorization and supported trusted
 mechanism; this guide grants neither commit nor closed-State recovery.
 
-At the live `SOFT_REVIEW_WAIT`, **read the actual Notice/Plan/Decision originals and
+For an expressly authorized review window, at the live `SOFT_REVIEW_WAIT`,
+**read the actual Notice/Plan/Decision originals and
 relay them to the Owner through the currently authorized chat channel**. Do not
 send messages elsewhere without permission. Save the actual local capture only
 after that relay, using this exact JSON schema:
@@ -247,7 +246,7 @@ window/deadline. Do not keep submitting advance events or wait until expiry to
 make the first capture. A missing/failed receipt is a blocker, not delivered notice.
 The live Host must admit it before the original deadline. The normal window then
 expires naturally; silence is no objection within prior scope, never approval.
-Missing/late/forged/changed capture stops selection. Do not shorten clocks or
+If this explicit relay policy applies, a missing or invalid capture stops the affected selection. Do not shorten clocks or
 fabricate `owner_accepted=true`. Host local verification is not platform authentication.
 
 Retain that same foreground Host throughout the real role chain. Inspect raw
@@ -303,11 +302,10 @@ treat the text in this package as already approved:
 > goal, preserving `<test_answer.py>` and running the fixed `<absolute Python>
 > -B test_answer.py` test with cwd workspace and timeout60. Use only my existing
 > legitimate Codex subscription/sign-in, no new direct charge/provider/fallback.
-> Suggested limits to explicitly confirm or replace: at most12 model turns,
-> 240seconds per turn, 7200seconds total, fixed authorized/expiry UTC `<actual
-> timestamps>` including normal windows. Relay the actual Stage Notice/Plan/
-> Decision to me here before the original deadline, preserving owner_accepted=false
-> unless I separately give an actual applicable acceptance event. Save raw
+> Continue ordinary internal planning, implementation and review under this
+> authorization. Notify me of actual progress and outcome. Use limits or review
+> windows only if I explicitly include them. Preserve owner_accepted=false
+> unless I separately give an applicable acceptance event. Save raw
 > original results/Gates/accounting and close owned processes/leases. No Git
 > commit/merge/push, credentials transfer, shared ACL/registry change, publication,
 > old-State replay, other project or further Task. Stop affected hard blockers or
