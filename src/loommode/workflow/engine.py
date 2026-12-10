@@ -478,11 +478,12 @@ class WorkflowEngine:
                 'task_id': state.task_id, 'family_task_id': family,
                 'used': {kind: totals[kind] for kind in totals['capacity']},
                 'capacity': totals['capacity'],
-                'remaining': {kind: totals['capacity'][kind] - totals[kind] for kind in totals['capacity']},
+                'remaining': {kind: limit - totals[kind] for kind, limit in totals['capacity'].items()
+                              if limit is not None},
                 'source_refs': sources,
-                'boundary': 'Read-only family accounting, not dispatch authorization. Cite the formal source refs, '
-                            'not this dynamic key. Native budget, Writer, current source/Grant and expiry are '
-                            'separate Host checks and must be rechecked before dispatch.'}, ensure_ascii=False)
+                'boundary': 'Cite the formal source refs. Ordinary implementations use the actual Task and '
+                            'the bound repair receipt for a repeat. The implementation count is cumulative. '
+                            'Actual subscription limits, Writer, current Grant and source checks still apply.'}, ensure_ascii=False)
         if node not in FRESH_NODES and state.mediation_result_ref:
             materials[state.mediation_result_ref] = self.artifacts.read(state.mediation_result_ref)
             if state.decision_handoff_ref:
@@ -1211,7 +1212,10 @@ class WorkflowEngine:
         family = self._allowance_family(state)
         members = [task for task in state.used_task_ids if self._allowance_family(state, task, require_source=False) == family]
         counts = {'implementation': 0, 'repair': 0, 'treatment': 0, 'decision_flow': 0, 'new_basis': 0}
-        capacity = {'implementation': 3, 'repair': 1, 'treatment': 1, 'decision_flow': 1}
+        legacy_implementation = (state.workflow_path != 'NORMAL' or self._managed_selected(state.task_id)
+                                 or bool(self.history_sources))
+        capacity = {'implementation': 3 if legacy_implementation else None,
+                    'repair': 1, 'treatment': 1, 'decision_flow': 1}
         blockers = set()
         for alias in ('HOST_ALLOWANCE_CONSUMPTION', 'HOST_ALLOWANCE_GRANT'):
             refs = state.artifact_refs.get(alias, [])
@@ -1235,7 +1239,8 @@ class WorkflowEngine:
                     for key, extra in value['additional_capacity'].items():
                         if key not in capacity or type(extra) is not int or extra < 0:
                             raise WorkflowError('invalid additional allowance capacity')
-                        capacity[key] += extra
+                        if capacity[key] is not None:
+                            capacity[key] += extra
                 else:
                     if (set(value) != {'origin', 'task_id', 'family_task_id', 'kind', 'ordinal',
                                       'blocker_id', 'source', 'dispatch_status'}
@@ -1264,10 +1269,32 @@ class WorkflowEngine:
         totals = self._allowance_totals(state)
         return totals[kind] < totals['capacity'][kind]
 
+    def _ordinary_implementation_source(self, state, source):
+        uses = [self.artifacts.read_json(ref) for ref in self._refs(state, 'HOST_ALLOWANCE_CONSUMPTION')]
+        uses = [row for row in uses if row['task_id'] == state.task_id]
+        attempts = [row for row in uses if row['kind'] == 'implementation']
+        if not attempts:
+            return source
+        result = state.last_result or {}
+        ref = result.get('result_ref')
+        if (result.get('action') != Action.TASK_REPAIR.value or not ref
+                or ref not in self._refs(state, 'DECISION') or not state.latest_execution_report_ref
+                or state.task_id in state.task_checkpoint_refs):
+            raise WorkflowError('repeat implementation requires an actual Task repair decision')
+        self.artifacts.assert_task_reference(ref, 'DECISION', state.task_id)
+        repair = self.artifacts.read_json(ref)
+        if (not any(row['kind'] == 'repair' and row['source'] == repair for row in uses)
+                or any(row['source'].get('repair_ref') == ref for row in attempts)):
+            raise WorkflowError('Task repair must have one unused Host-recorded decision')
+        return {**source, 'repair_ref': ref}
+
     def _consume_allowance(self, state, kind, source):
         totals = self._allowance_totals(state)
-        if kind != 'new_basis' and totals[kind] >= totals['capacity'][kind]:
+        limit = totals['capacity'].get(kind)
+        if limit is not None and totals[kind] >= limit:
             raise WorkflowError(f'{kind} allowance exhausted for actual causal family')
+        if kind == 'implementation' and limit is None:
+            source = self._ordinary_implementation_source(state, source)
         value = {'origin': 'HOST_ALLOWANCE_CONSUMPTION', 'task_id': state.task_id,
             'family_task_id': totals['family_task_id'], 'kind': kind, 'ordinal': totals[kind] + 1,
             'blocker_id': state.active_blocker_id, 'source': source,

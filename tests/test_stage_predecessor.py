@@ -29,6 +29,31 @@ from tests.workflow_support import mediation, response
 
 
 class StagePredecessorTests(unittest.TestCase):
+    def test_normal_implementation_uses_one_formal_repair_after_three_family_dispatches(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scene = NoChangeScene(directory, native=True)
+        scene.advance(Node.PROMOTER_RESULT_REVIEW)
+        engine = scene.engine
+        state = engine.state
+        source = {'intent_ref': state.formal_task_intent_ref, 'final_ref': state.formal_constraint_ref}
+        totals = engine._allowance_totals(state)
+        self.assertEqual(totals['implementation'], 1)
+        self.assertIsNone(totals['capacity']['implementation'])
+        with self.assertRaisesRegex(WorkflowError, 'requires an actual Task repair'):
+            engine._consume_allowance(state, 'implementation', source)
+
+        repair = response(Node.PROMOTER_RESULT_REVIEW, 'TASK_REPAIR', handoff='Check the remaining fixed case.')
+        engine._consume_allowance(state, 'repair', repair)
+        repair_ref = engine._save_artifact(state, 'DECISION', json.dumps(repair))
+        state.last_result = {'action': 'TASK_REPAIR', 'result_ref': repair_ref}
+        cumulative = {**engine._allowance_totals(state), 'implementation': 3}
+        with patch.object(engine, '_allowance_totals', return_value=cumulative):
+            received = engine._consume_allowance(state, 'implementation', source)
+            self.assertEqual(scene.artifacts.read_json(received)['ordinal'], 4)
+            self.assertEqual(scene.artifacts.read_json(received)['source']['repair_ref'], repair_ref)
+            with self.assertRaisesRegex(WorkflowError, 'one unused Host-recorded decision'):
+                engine._consume_allowance(state, 'implementation', source)
+
     def test_final_decision_uses_verified_scope_without_resending_delegation_history(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scene = NoChangeScene(directory)
