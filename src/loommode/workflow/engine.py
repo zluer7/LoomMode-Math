@@ -923,6 +923,8 @@ class WorkflowEngine:
 
     def _blocker(self, state: WorkflowState, result: dict[str, Any]) -> dict[str, Any]:
         key = result["blocker_id"] or state.active_blocker_id
+        if not key and state.workflow_path == 'NORMAL' and state.formal_task_intent_ref:
+            key = state.task_id
         if not key:
             raise WorkflowError("repair/Decision requires explicit stable blocker identity")
         if state.active_blocker_id and key != state.active_blocker_id:

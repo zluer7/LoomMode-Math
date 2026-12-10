@@ -29,6 +29,20 @@ from tests.workflow_support import mediation, response
 
 
 class StagePredecessorTests(unittest.TestCase):
+    def test_normal_arbitration_fallback_uses_the_current_task_identity(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scene = NoChangeScene(directory)
+        scene.advance(Node.CONSTRAINT_FINALIZE)
+        state = scene.engine.state
+        result = response(Node.CONSTRAINT_FINALIZE, 'REQUEST_PROMOTER_ARBITRATION')
+        self.assertIsNone(result['blocker_id'])
+
+        changed = scene.engine._blocker(state, result)
+        self.assertEqual(state.active_blocker_id, state.task_id)
+        self.assertIs(scene.engine._blocker(state, result), changed)
+        with self.assertRaisesRegex(WorkflowError, 'cannot be renamed'):
+            scene.engine._blocker(state, {**result, 'blocker_id': 'unauthorized-reset'})
+
     def test_normal_implementation_uses_one_formal_repair_after_three_family_dispatches(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scene = NoChangeScene(directory, native=True)
