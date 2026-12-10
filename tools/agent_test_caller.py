@@ -88,6 +88,19 @@ class OneTaskCaller:
         return {'identity_sha256': self._identity_pin['sha256'], 'ledger_head': self._head,
                 'ledger_count': self._event_count}
 
+    def recovery_snapshot(self, prior=None):
+        self.check()
+        _pinned(self._identity_pin)
+        current = self._checkpoint_rows()
+        if prior is not None:
+            count = prior['ledger_count']
+            if (current['identity_sha256'] != prior['identity_sha256']
+                    or not 0 < count <= current['ledger_count']
+                    or hashlib.sha256((self.directory / ('event-%06d.json' % count)).read_bytes()).hexdigest()
+                    != prior['ledger_head']):
+                raise WorkflowError('original protected-selection Caller chain changed')
+        return current
+
     def checkpoint_snapshot(self, *, check_live=True):
         if check_live:
             self.check()
@@ -364,6 +377,7 @@ def _install_guards(host, caller, *, restart=None):
             raise WorkflowError('original Caller evidence changed before checkpoint continuation')
     host.require_native_executor_admission(task_id=caller.task, caller_id=caller.caller_id,
                                          reserve=caller.reserve_native, seal=caller.seal_native)
+    host.engine._recovery_accounting = caller.recovery_snapshot
     adapter = host.engine.roles.adapter
     original = adapter.run_turn
     adapter.run_turn = lambda **kwargs: caller.run_turn(original, **kwargs)

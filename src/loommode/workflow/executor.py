@@ -82,6 +82,7 @@ class ExecutorRuntime:
             'workspace': str(policy.workspace.resolve(strict=True)),
             'readable_paths': list(policy.readable_paths), 'writable_paths': list(policy.writable_paths),
             'fixed_tests': [{**asdict(spec), 'argv': list(spec.argv)} for spec in policy.test_specs],
+            'public_math_research': policy.public_math_research,
             'stageable': list(policy.stageable_paths), 'commit_messages': list(policy.commit_messages),
             'allow_no_dev_change': policy.allow_no_dev_change,
             'normal_supply_authority_ref': policy.normal_supply_authority_ref,

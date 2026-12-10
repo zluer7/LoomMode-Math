@@ -12,6 +12,7 @@ from loommode.workflow.transitions import Node, Role, TABLE
 from .contracts import parse_result, result_schema, validate, OVERRIDE_SCHEMA
 from .prompts import build_prompt
 from loommode.tools.filesystem import BoundedFileSystem
+from loommode.tools.public_research import RESEARCH_TOOLS
 from .explanation import (OWNER_STATUS_EXPLANATION, explanation_prompt, explanation_schema,
                           parse_explanation, validate_explanation)
 from loommode.workflow.errors import OutputProblem
@@ -40,10 +41,16 @@ def run_handoff(adapter, *, node, state, receipt_observer=None, **kwargs):
         exc=WorkflowError('role Adapter invocation failed')
         exc.safe_observation=observation
         raise exc
-    return Invocation(turn.structured_result, kwargs['thread_id'], metadata={
-        'model': kwargs['model'], 'reasoning_effort': kwargs['reasoning_effort'],
-        'turn_id': turn.turn_id, 'elapsed_ms': turn.elapsed_ms, 'safe_observation':observation,
-        'raw_output': captured[-1] if captured else None})
+    facts = {'model': kwargs['model'], 'reasoning_effort': kwargs['reasoning_effort'],
+             'turn_id': turn.turn_id, 'elapsed_ms': turn.elapsed_ms, 'safe_observation': observation,
+             'raw_output': captured[-1] if captured else None}
+    if node in {Node.TASK_SELECTION, Node.DECISION_MEDIATION}:
+        read_tools = {'loommode_list_files', 'loommode_read_file'} | RESEARCH_TOOLS
+        facts['selection_read_only_verified'] = (
+            kwargs['tool_profile'] == ToolProfile.READ_ONLY_REVIEW and turn.terminal_status == 'completed'
+            and turn.thread_id == kwargs['thread_id'] and bool(turn.turn_id)
+            and all(entry.tool in read_tools for entry in turn.tool_audit))
+    return Invocation(turn.structured_result, kwargs['thread_id'], metadata=facts)
 
 
 @dataclass(frozen=True)
@@ -294,7 +301,8 @@ class RoleRuntime:
                 relay = getattr(self, 'caller_relay_verification', None)
                 if relay is not None:
                     materials = relay.bind_context(state, node.value, materials, context.thread_id, self.adapter.registry)
-                prompt = build_prompt(role_text=text + '\nCorrect the report only; no tools or re-execution.',
+                target = 'Task selection output' if node == Node.TASK_SELECTION else 'report'
+                prompt = build_prompt(role_text=text + f'\nCorrect the {target} only; no tools or re-execution.',
                     activity=node.value, state=state, materials=materials, allowed_schema=result_schema(node, state),
                     profile=(model, effort))
                 return run_handoff(self.adapter, node=node, state=state, thread_id=context.thread_id,

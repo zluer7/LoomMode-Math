@@ -576,6 +576,15 @@ class CallerVerification:
             return self._input['scope']
         return list(self.followup_policy(task_id).writable_paths)
 
+    def selection_input_matches(self, intent):
+        # Dynamic follow-on policy still requires a registered Intent and Writer.
+        return (intent['task_id'] != self._identity[2]
+                or self._intent_matches(intent, self._identity[2], self._input['scope']))
+
+    def _intent_matches(self, intent, task, scope):
+        return (intent.get('task_id') == task and intent.get('scope') == scope
+                and set(self._required).issubset(intent.get('authority_refs', [])))
+
     def materials(self, state, activity, materials, authorities, *, native=False):
         if native and activity != 'EXECUTOR_IMPLEMENT':
             raise WorkflowError('native caller facts apply only to implementation')
@@ -591,14 +600,18 @@ class CallerVerification:
             if not intent_ref or intent_ref not in materials:
                 raise WorkflowError('caller verification missing original Task Intent')
             intent = self._json(materials[intent_ref])
-            if (intent.get('task_id') != task or intent.get('scope') != scope
-                    or not set(self._required).issubset(intent.get('authority_refs', []))):
+            if not self._intent_matches(intent, task, scope):
                 raise WorkflowError('caller verification Task Intent/scope/source binding mismatch')
         if activity == 'STAGE_PLANNING' or activity in self.activities or state.get('task_id') is not None:
             for ref in self._required:
                 result[ref] = authorities[ref]  # Preserve required original Intent sources downstream too.
         if activity not in self.activities and not native:
             return result
+        if activity == 'TASK_SELECTION':
+            result['HOST_CALLER_ROOT_TASK'] = json.dumps({
+                'task_id': original_task, 'scope': self._input['scope'],
+                'required_authority_refs': self._required,
+            }, ensure_ascii=False)
         result['HOST_CALLER_VERIFICATION'] = json.dumps({
             'origin': 'HOST_CALLER_VERIFICATION', 'source': 'DERIVED_HOST_REVALIDATION_NOT_A_NEW_GRANT',
             'project': project, 'stage_id': stage, 'task_id': task, 'workspace': workspace,

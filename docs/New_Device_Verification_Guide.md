@@ -1,6 +1,6 @@
 # LoomMode-Math 新设备独立验证
 
-在一台此前未配置本项目的普通 Windows 设备上，用 [GitHub Release `v1.0.0`](https://github.com/zluer7/LoomMode-Math/releases/tag/v1.0.0) 的产品 ZIP、外部 SHA-256 和交付清单完成验收。使用自己的 Windows 用户会话、实际已登录的 Codex 订阅、本机 Python 和 Git。所有项目输入和权限均在新设备建立。先离线安装，再领取本次运行授权。[快速安装](QUICK_START.md)
+在一台此前未配置本项目的普通 Windows 设备上，用 [GitHub Release `v1.0.1-rc.1`](https://github.com/zluer7/LoomMode-Math/releases/tag/v1.0.1-rc.1) 的产品 ZIP、外部 SHA-256 和交付清单完成验收。使用自己的 Windows 用户会话、实际已登录的 Codex 订阅、本机 Python 和 Git。所有项目输入和权限均在新设备建立。先离线安装，再领取本次运行授权。[快速安装](QUICK_START.md)
 
 ## 建议题面
 

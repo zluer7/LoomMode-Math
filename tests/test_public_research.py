@@ -105,6 +105,8 @@ class PublicResearchTests(unittest.TestCase):
         self.assertTrue(get.call_args.args[0].startswith('https://export.arxiv.org/api/query?'))
 
     def test_arxiv_latex_is_read_without_extracting_archive_members(self):
+        _versioned_article_html.cache_clear()
+        self.addCleanup(_versioned_article_html.cache_clear)
         runtime = self.runtime(enabled=True)
         document = rb'\documentclass{article}\begin{document}A theorem.\end{document}'
         output = BytesIO()
@@ -119,10 +121,15 @@ class PublicResearchTests(unittest.TestCase):
             tar.addfile(target)
         raw = gzip.compress(output.getvalue())
         args = {'version': '1802.00085v3', 'format': 'latex'}
-        with patch('loommode.tools.public_research._get', return_value=raw) as get:
+        html_without_article = b'<html><p>1802.00085v3</p></html>'
+        with patch('loommode.tools.public_research._get', side_effect=[html_without_article, raw, raw]) as get:
             refused = runtime.handle_call({'tool': READ_TOOL, 'arguments': {**args, 'file': '../escape.tex'}})
             self.assertFalse(refused['success'])
             get.assert_not_called()
+            unavailable = runtime.handle_call({'tool': READ_TOOL, 'arguments': {'version': args['version']}})
+            self.assertTrue(unavailable['success'])
+            self.assertEqual(unavailable['output']['status'], 'UNAVAILABLE')
+            self.assertNotIn('text', unavailable['output'])
             index = runtime.handle_call({'tool': READ_TOOL, 'arguments': args})['output']
             text = runtime.handle_call({'tool': READ_TOOL, 'arguments': {**args, 'file': index['files'][0]}})['output']
         self.assertEqual(index['files'], ['paper/main.tex'])

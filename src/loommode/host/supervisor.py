@@ -308,14 +308,33 @@ class SupervisorHost:
             raise WorkflowError('closed Stage must supply its one formal Stage Record')
         record_ref = records[0]
         engine.artifacts.assert_task_reference(record_ref, 'STAGE_RECORD', engine.state.stage_id)
+        task_evidence = {}
+        if engine.state.task_checkpoint_refs:
+            stage_record = engine.artifacts.read_json(record_ref)
+            if (stage_record.get('stage') != engine.state.stage_id
+                    or stage_record.get('checkpoints') != engine.state.task_checkpoint_refs):
+                raise WorkflowError('Stage Record checkpoint inventory differs from closed State')
+            for task, checkpoint in engine.state.task_checkpoint_refs.items():
+                history = stage_record['task_history'][task]
+                reports = [ref for ref in engine.state.artifact_refs.get('EXECUTION_REPORT', [])
+                           if ref in history['evidence_refs']
+                           and Path(ref.rsplit('#sha256=', 1)[0]).name.startswith(task + '_EXECUTION_REPORT_')]
+                if (history['disposition'] != 'CHECKPOINTED' or history['checkpoint_ref'] != checkpoint
+                        or not reports):
+                    raise WorkflowError('closed Stage lacks accepted Task report/checkpoint evidence')
+                report = reports[-1]
+                engine.artifacts.assert_task_reference(report, 'EXECUTION_REPORT', task)
+                engine.artifacts.assert_task_reference(checkpoint, 'DECISION', task)
+                task_evidence[task] = {'report_ref': report, 'checkpoint_ref': checkpoint}
         predecessor = {
             'origin': 'HOST_PREDECESSOR_STAGE_INPUT', 'source_stage': engine.state.stage_id,
             'target_stage': candidate.state.stage_id, 'authority_ref': grant.authority_ref,
             'authority_sha256': grant.authority_sha256, 'closeout_ref': engine.state.stage_closeout_ref,
             'knowledge_ref': engine.state.stage_knowledge_ref,
-            'record_ref': record_ref,
+            'record_ref': record_ref, 'task_evidence': task_evidence,
         }
         predecessor_evidence = [predecessor[key] for key in ('closeout_ref', 'knowledge_ref', 'record_ref')]
+        predecessor_evidence.extend(ref for row in task_evidence.values() for ref in row.values())
         for ref in predecessor_evidence:
             if candidate.artifacts.read(ref) != engine.artifacts.read(ref):
                 raise WorkflowError('successor cannot verify the original closed Stage evidence')
@@ -577,7 +596,9 @@ class SupervisorHost:
             pause = None
             if self._operator_paused and not (self._closing or self._failure or self.host.stop_requested):
                 pause = 'PENDING_JOIN' if self._pending or self._operation else 'JOINED'
+            active_hold = (state.last_result or {}).get('protected_selection_ref')
             return {"run_id": self.run_id, "binding": copy.deepcopy(self._binding),
+                "protected_selection_ref": active_hold,
                 'completed_stages': copy.deepcopy(self._completed_stages),
                 'soft_window': copy.deepcopy(self.host.windows.current),
                 "phase": 'PAUSED' if pause == 'JOINED' else self._phase, "runtime_alive": alive,

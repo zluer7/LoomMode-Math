@@ -24,7 +24,7 @@ from loommode.workflow.state import StateStore, WorkflowState
 from loommode.workflow.transitions import Node
 from tests.test_caller_verification import supplied
 from tests.test_no_dev_change import NoChangeScene
-from tests.workflow_support import response
+from tests.workflow_support import mediation, response
 
 
 class StagePredecessorTests(unittest.TestCase):
@@ -166,6 +166,111 @@ class StagePredecessorTests(unittest.TestCase):
         self.assertEqual(supervisor.run_id, facts['run_id'])
         self.assertEqual(sum('\nACTIVITY: STAGE_REVIEW\n' in row['prompt'] for row in scene.adapter.prompts), 1)
 
+    def _protected_selection_scene(self, *, drift=False, run_fixed_test=False, correct_effectful_selection=False):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scene = NoChangeScene(directory, native=True)
+        engine = scene.engine
+        index = next(i for i, row in enumerate(scene.adapter.script) if row[0] == Node.TASK_SELECTION)
+        signal = response(Node.TASK_SELECTION, 'HUMAN_REQUIRED', artifacts=[], escalation={
+            'origin_role': 'Promoter', 'origin_activity': 'TASK_SELECTION', 'stage_id': 'FX-A1',
+            'task_id': None, 'category': 'INTERNAL_FINDING', 'reason': 'Optional evidence route unavailable.',
+            'evidence_refs': ['owner'], 'requested_treatment': 'RETAIN_INTERNAL',
+        })
+        choice = mediation('RETAIN_INTERNAL', handoff='Use the authorized local arithmetic evidence.')
+        choice['mediation']['notice'] = None
+        original_signal = None
+        if correct_effectful_selection:
+            original_signal = {**signal, 'escalation': {**signal['escalation'], 'evidence_refs': ['unregistered']}}
+            choice = mediation('SAFE_STOP')
+        replies = [(Node.TASK_SELECTION, signal), (Node.DECISION_MEDIATION, choice)]
+        if original_signal:
+            replies.insert(0, (Node.TASK_SELECTION, original_signal))
+        scene.adapter.script[index:index] = replies
+        original = scene.adapter.run_turn
+        calls = []
+        if run_fixed_test or correct_effectful_selection:
+            engine.roles.policy = replace(engine.roles.policy, test_specs=scene.executor.stage_policy.test_specs)
+        def run_turn(**kwargs):
+            calls.append(kwargs['prompt'].split('\nACTIVITY: ')[1].split('\n', 1)[0])
+            if calls[-1] == Node.DECISION_MEDIATION.value:
+                if drift:
+                    (scene.repo / 'unexpected.txt').write_text('independent fixture drift', encoding='utf-8')
+            effectful_correction = (correct_effectful_selection and calls[-1] == Node.TASK_SELECTION.value
+                                    and calls.count(Node.TASK_SELECTION.value) == 1)
+            if (run_fixed_test and calls[-1] == Node.DECISION_MEDIATION.value) or effectful_correction:
+                runtime = scene.adapter.runtimes[kwargs['thread_id']]
+                index = runtime.audit_index()
+                tested = runtime.handle_call({'tool': 'loommode_run_test', 'arguments': {'test_id': 'unit'}})
+                self.assertTrue(tested['success'])
+                called = runtime.audit_since(index)
+                reply = original(**kwargs)
+                return replace(reply, tool_audit=called + reply.tool_audit)
+            return original(**kwargs)
+        scene.adapter.run_turn = run_turn
+
+        # The ledger producer has its own chained-receipt tests. This fixture
+        # accounts for each scripted role call and pins its monotonic prefix.
+        def accounting(prior):
+            if prior:
+                self.assertLessEqual(prior['ledger_count'], len(calls))
+            return {'identity_sha256': 'fixture', 'ledger_head': str(len(calls)), 'ledger_count': len(calls)}
+        engine._recovery_accounting = accounting
+        entry = DecisionEntry(scene.projection(), engine.roles)
+        host = DecisionHost(entry, engine, allow_progress=True, allow_owner_events=True)
+        supervisor = SupervisorHost(host)
+        self.addCleanup(supervisor.close)
+        supervisor.start(DelegationRequest.from_snapshot(entry.query(), 'current_stage'), automatic=True)
+        protected = drift or run_fixed_test or correct_effectful_selection
+        target = Node.COMPLETED.value
+        if correct_effectful_selection:
+            target = Node.HUMAN_BLOCK.value
+        elif protected:
+            target = Node.FAILED.value
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and engine.state.current_node != target:
+            facts = supervisor._managed_facts()
+            if facts['failure'] and not protected:
+                self.fail(facts['failure'])
+            supervisor.wait_for_update(facts['update_cursor'], timeout=1)
+        self.assertEqual(engine.state.current_node, target)
+        return scene, supervisor, calls
+
+    def test_protected_selection_reenters_and_completes_same_automatic_delegation(self):
+        scene, supervisor, calls = self._protected_selection_scene()
+        refs = scene.engine.state.artifact_refs
+        hold = scene.artifacts.read_json(refs['HOST_PROTECTED_SELECTION'][0])
+        reentry = scene.artifacts.read_json(refs['HOST_SELECTION_REENTRY'][0])
+        self.assertEqual(reentry['hold_ref'], refs['HOST_PROTECTED_SELECTION'][0])
+        self.assertEqual(reentry['run_id'], supervisor.run_id)
+        self.assertEqual(reentry['accounting']['ledger_count'], hold['facts']['accounting']['ledger_count'] + 1)
+        self.assertTrue(scene.engine.state.task_checkpoint_refs)
+        self.assertEqual(calls.count('DECISION_MEDIATION'), 1)
+        self.assertEqual(calls.count('EXECUTOR_IMPLEMENT'), 1)
+        self.assertFalse(scene.engine.state.human_events)
+        self.assertFalse(scene.engine.state.owner_accepted)
+
+    def test_protected_selection_rejects_workspace_drift_without_redispatch(self):
+        scene, _, calls = self._protected_selection_scene(drift=True)
+        self.assertIn('HOST_PROTECTED_SELECTION', scene.engine.state.artifact_refs)
+        self.assertNotIn('HOST_SELECTION_REENTRY', scene.engine.state.artifact_refs)
+        self.assertEqual(calls.count('TASK_SELECTION'), 1)
+        self.assertNotIn('EXECUTOR_IMPLEMENT', calls)
+
+    def test_protected_selection_rejects_a_fixed_test_during_diagnosis(self):
+        scene, _, calls = self._protected_selection_scene(run_fixed_test=True)
+        self.assertIn('HOST_PROTECTED_SELECTION', scene.engine.state.artifact_refs)
+        self.assertNotIn('HOST_SELECTION_REENTRY', scene.engine.state.artifact_refs)
+        self.assertEqual(calls.count('DECISION_MEDIATION'), 1)
+        self.assertNotIn('EXECUTOR_IMPLEMENT', calls)
+
+    def test_selection_correction_cannot_hide_prior_fixed_test_effects(self):
+        scene, _, calls = self._protected_selection_scene(correct_effectful_selection=True)
+        refs = scene.engine.state.artifact_refs
+        self.assertNotIn('HOST_PROTECTED_SELECTION', refs)
+        self.assertNotIn('HOST_SELECTION_REENTRY', refs)
+        self.assertEqual(calls.count('TASK_SELECTION'), 2)
+        self.assertNotIn('EXECUTOR_IMPLEMENT', calls)
+
     def test_original_closeout_and_knowledge_reach_successor_planning(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scene = NoChangeScene(directory, native=True)
@@ -226,12 +331,22 @@ class StagePredecessorTests(unittest.TestCase):
         for evidence in ('closeout_ref', 'knowledge_ref', 'record_ref'):
             original = handoff[evidence]
             self.assertEqual(materials[original], scene.artifacts.read(original))
+        source_record = scene.artifacts.read_json(handoff['record_ref'])
+        self.assertTrue(handoff['task_evidence'])
+        for task, row in handoff['task_evidence'].items():
+            self.assertEqual(row['checkpoint_ref'], source_record['checkpoints'][task])
+            for original in row.values():
+                self.assertEqual(materials[original], scene.artifacts.read(original))
+                self.assertEqual(predecessor._materials(state, Node.TASK_SELECTION)[original], materials[original])
         from loommode.workflow.transitions import Role
         finding = {'origin_role':Role.PROMOTER.value, 'origin_activity':Node.STAGE_PLANNING.value,
                    'stage_id':state.stage_id, 'task_id':None, 'category':'UPSTREAM_AUTHORITY_OR_CONTRACT',
                    'reason':'Check a real supplied predecessor reference.', 'evidence_refs':[handoff['record_ref']],
                    'requested_treatment':'SAFE_STOP'}
         output = response(Node.STAGE_PLANNING, 'HUMAN_REQUIRED', artifacts=[], escalation=finding)
+        predecessor._check_handoff(Node.STAGE_PLANNING, output, state)
+        checkpoint = next(iter(handoff['task_evidence'].values()))['checkpoint_ref']
+        output['escalation']['evidence_refs'] = [checkpoint]
         predecessor._check_handoff(Node.STAGE_PLANNING, output, state)
         output['escalation']['evidence_refs'] = ['unregistered-predecessor-reference']
         with self.assertRaisesRegex(WorkflowError, 'registered formal artifacts'):
@@ -248,3 +363,13 @@ class StagePredecessorTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'verified origin/evidence'):
             predecessor._apply_issues(state, [{**update, 'issue_id':'FX-A1-UNKNOWN-01',
                                                'evidence_refs':['unregistered-predecessor-reference']}])
+
+        path = Path(checkpoint.rsplit('#sha256=', 1)[0])
+        original_bytes = path.read_bytes()
+        try:
+            path.write_bytes(original_bytes + b' ')
+            with self.assertRaisesRegex(WorkflowError, 'invalid formal artifact reference') as rejected:
+                predecessor._predecessor_materials(state)
+            self.assertEqual(str(rejected.exception.__cause__), 'formal artifact digest changed')
+        finally:
+            path.write_bytes(original_bytes)

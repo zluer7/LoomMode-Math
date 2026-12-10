@@ -3,6 +3,8 @@
 Raw exception text, tool output and nested error details never enter new saved
 failure evidence. Historical five-field receipts remain readable separately.
 """
+from pathlib import Path
+import re
 from typing import Any
 
 from loommode.codex.errors import ErrorCategory, LoomModeError
@@ -119,7 +121,23 @@ def valid_failure_receipt(value: Any, *, task: str, activities: set[str]) -> boo
             and value["error"] == REASON_TEXT[value["reason_code"]])
 
 
-FAILURE_STAGES=frozenset({'transport','terminal_publication','parser_schema','handoff','route','artifact','state'})
+def safe_workflow_frames(exc: Exception) -> list[dict[str, Any]]:
+    """Keep bounded LoomMode frame locations, without arguments, paths or source text."""
+    root = Path(__file__).resolve().parents[1]
+    frames = []
+    trace = exc.__traceback__
+    while trace:
+        code = trace.tb_frame.f_code
+        source = Path(code.co_filename)
+        if source.is_relative_to(root):
+            module = source.relative_to(root).as_posix()
+            if re.fullmatch(r'[a-z0-9_/]+\.py', module) and re.fullmatch(r'[a-zA-Z0-9_]+', code.co_name):
+                frames.append({'module': module, 'function': code.co_name, 'line': trace.tb_lineno})
+        trace = trace.tb_next
+    return frames[-8:]
+
+
+FAILURE_STAGES=frozenset({'transport','terminal_publication','parser_schema','materials','handoff','route','artifact','state'})
 def safe_observation(value, stage='transport'):
     import re
     value=value if isinstance(value,dict) else {}

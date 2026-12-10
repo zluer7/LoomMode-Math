@@ -14,7 +14,7 @@
 
 ## 启动已有委托
 
-把原题、独立工作目录、成果要求和授权交给准备绑定的受信操作者。准备人员将已有本机技术配置和实际授权装配为 Product 绑定，并保存真实预检结果。使用普通 Windows 独立终端运行 `serve`，在另一个终端以同一绑定和实际 endpoint 查询状态。
+把完整目标、原题、独立工作目录、资源边界及保留给 Owner 的重大事项一次交给受信操作者。阶段计划、任务拆分、普通技术选择与授权内纠正由团队在现有合法路由内办理。准备人员据已有本机配置和真实授权装配 Product 绑定并保存预检，使用普通 Windows 独立终端运行 `serve`，在另一个终端以同一绑定和实际 endpoint 查询状态。
 
 单次人工试用使用 `automatic=false` 并按原 2.0.0 指南逐次 `advance`。具有整体委托的 Product 可用 `automatic=true`，按实际绑定选择 `current_stage`、`major_phase` 或 `explicit_bounded_scope`。计划与验收通知遵循相应真实软窗口。符合本地 Git 授权并通过实际 Result Gate 和固定检查后，Host 才能保存相应检查点。 [受管单任务指南](MANAGED_TASK.md)
 
@@ -42,9 +42,9 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 
 启用 `checkpoint_restart` 的绑定可在手动委托、已验收并完成检查点后的空闲 `TASK_SELECTION` 执行 `--op checkpoint-close`。保存原返回的 `closed_checkpoint.run_id` 和 `closed_checkpoint.sha256`，确认 Writer 已释放及原终端退出。再用同一绑定在普通独立终端运行 `--op serve --restart-from RUN_ID SHA256`。核对 `canonical_entry.restarted_from`、原 Task 检查点和相同工件。新进程的同一原阶段可从 Task 选择继续，额度和日期以原 Caller 授权为准。
 
-状态为 `FAILED` 或效果未知时保留原 State、正式报告和账本。通过原 endpoint 的 `--op diagnostic` 了解 Worker 及 Writer，再按实际条件使用既有 `safe-close`。该路径只收束当前 Host 资源，业务接续仍须经实际检查点和原授权验证。
+普通任务问题优先沿当前角色、Promoter 和必要 Decision 的原路由处理。`HUMAN_BLOCK` 或托管 `STOPPED` 的后续动作取决于真实阻断原因和已具备的接续入口。状态为 `FAILED` 或效果未知时保留原 State、正式报告和账本。通过原 endpoint 的 `--op diagnostic` 了解 Worker 及 Writer，再按实际条件使用既有 `safe-close`。该路径只收束当前 Host 资源，业务接续仍须经实际检查点和原授权验证。
 
-以 `automatic:true` 启动后，使用同一入口的 `--op pause` 等待已提交工作收束。`PAUSE_PENDING` 表示仍在等待 Worker，`PAUSED` 表示本次普通推进已停在加入边界。Writer 仍由原 Host 持有，软窗口继续计时。`--op resume` 校验原绑定后恢复同一委托。需要立即反对或止停时，使用原有 Owner 反对或紧急暂停入口。
+以 `automatic:true` 启动后，使用同一入口的 `--op pause` 等待已提交工作收束。`PAUSE_PENDING` 表示仍在等待 Worker，`PAUSED` 表示本次普通推进已停在加入边界。Writer 仍由原 Host 持有，软窗口继续计时。`--op resume` 校验原绑定后恢复同一委托的正常暂停。遇到保护性停止，使用原诊断和适用的正式处置入口。需要立即反对或止停时，使用原有 Owner 反对或紧急暂停入口。
 
 已授权文件无法通过原生启动入口修改时，可信配置可选 `codex.bounded_host_file_edits`。原生 shell 保持关闭，已有 Host 回调按当前 Task 的路径和原 Writer 校验精确替换，固定测试与本地 Git 门禁沿用原入口。在具备现有父级接续授权、固定测试、此 Host 模式及适用检查点权限的场景，可选 `followup_verification_checkpoint` 组织只查证的后继。该后继核对原报告和检查点，关闭文件替换与模型 Git 路径，在验证真实固定测试前后没有变化后提交 Host 无变更回执。
 
@@ -61,3 +61,7 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 需要在已授权时限内缩短普通软审阅时，同一 Phase 可在 `review_policy_ref` 引用适用于全部 Stage 的同一初始授权材料。原件包含 `origin: OWNER_PHASE_SOFT_WINDOWS`、`scope_grant_ref`、`scope_grant_sha256`、正整数 `review_seconds` 和 `acceptance_seconds`。Host 比对该原件和当前父 Grant，以实际等待时长发布通知及回执。缺少这个可选输入时使用 1800 和 3600 秒默认值。明确反对和其他硬门禁各自按原流程处理。
 
 此配置支持同一 Host 的正常 Stage 转交。`checkpoint_restart` 继续由单 Stage 入口承担。实际跨 Stage 重启和启用新审阅时长的受管运行仍需各自的实机验证。
+
+## 已知只读选题的内部保护与再入
+
+本候选在 Caller 受管的自动委托内保留具体受阻的 Task 选择，显示 `protected_selection_ref` 及当前 Decision 活动。Decision 使用实际保护回执组织原授权内的材料补正或选择替代路径。后续由 Host 重新核验同一 run、Writer、已关闭的前序效果、Git、真实授权及原账本，再开放原选题。状态查询、正式软窗口通知与任何实际 Owner 决定沿用原入口。 `SAFE_STOP`、真正 Hard Gate 及未知效果仍按其实际保护处理。现有单 Stage 检查点重启限于其原适用边界。 [治理补充](LoomMode_Delegation_Governance_Supplement_v001.md) · [候选版本说明](Recovery_Release_Notes.md)

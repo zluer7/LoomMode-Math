@@ -149,6 +149,42 @@ class CallerVerificationTests(unittest.TestCase):
         self.assertEqual(self.scene.engine.state.current_node,'HUMAN_BLOCK')
         self.assertFalse(self.scene.engine.state.owner_accepted)
 
+    def test_caller_root_intent_with_prose_in_scope_is_corrected_before_persistence(self):
+        script = self.scene.adapter.script
+        index = next(i for i, (node, _) in enumerate(script) if node == Node.TASK_SELECTION)
+        node, valid = script[index]
+        invalid = copy.deepcopy(valid)
+        invalid['intent']['scope'].append('Preserve every file outside the listed writable paths.')
+        script.insert(index, (node, invalid))
+        state = self.draft()
+        self.assertEqual(len(state.artifact_refs['TASK_INTENT']), 1)
+        self.assertEqual(self.scene.artifacts.read_json(state.formal_task_intent_ref), valid['intent'])
+        selection_calls = [call['prompt'] for call in self.scene.adapter.prompts
+                           if '\nACTIVITY: TASK_SELECTION\n' in call['prompt']]
+        self.assertEqual(len(selection_calls), 2)
+        self.assertIn('Correct the Task selection output only', selection_calls[-1])
+        self.assertIn('HOST_CALLER_ROOT_TASK', selection_calls[-1])
+        self.assertFalse(state.waiting_human)
+        self.scene.engine.step()
+        self.assertEqual(self.scene.engine.state.current_node, 'DISCUSS_NORMAL')
+
+    def test_repeated_selection_error_reaches_decision_without_a_persisted_intent(self):
+        script = self.scene.adapter.script
+        index = next(i for i, (node, _) in enumerate(script) if node == Node.TASK_SELECTION)
+        node, valid = script[index]
+        invalid = copy.deepcopy(valid)
+        invalid['intent']['scope'].append('outside.py')
+        script[index:index] = [(node, invalid), (node, invalid), (Node.DECISION_MEDIATION, mediation('RETAIN_INTERNAL'))]
+        self.scene.advance(Node.DECISION_MEDIATION)
+        state = self.scene.engine.state
+        self.assertIsNone(state.formal_task_intent_ref)
+        self.assertEqual(state.used_task_ids, [])
+        self.scene.engine.step()
+        self.assertEqual(self.scene.engine.state.current_node, 'TASK_SELECTION')
+        self.scene.advance(Node.CONSTRAINT_DRAFT)
+        self.assertEqual(self.scene.engine.grant().authority_ref, 'owner')
+        self.assertFalse(self.scene.engine.state.owner_accepted)
+
     def test_required_originals_remain_available_to_executor_without_host_only_bodies(self):
         self.scene.advance(Node.EXECUTOR_IMPLEMENT)
         material = self.scene.engine._materials(self.scene.engine.state,Node.EXECUTOR_IMPLEMENT)

@@ -576,6 +576,18 @@
     {
       "source": "docs/Agent_Test_Dependencies.md",
       "target": "docs/Agent_Test_Dependencies.md"
+    },
+    {
+      "source": "docs/LoomMode_Delegation_Governance_Supplement_v001.md",
+      "target": "docs/LoomMode_Delegation_Governance_Supplement_v001.md"
+    },
+    {
+      "source": "docs/Task_Constraint_Template.md",
+      "target": "docs/Task_Constraint_Template.md"
+    },
+    {
+      "source": "docs/Recovery_Release_Notes.md",
+      "target": "docs/Recovery_Release_Notes.md"
     }
   ]
 }

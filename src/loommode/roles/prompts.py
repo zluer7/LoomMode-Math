@@ -4,19 +4,19 @@ from typing import Any
 from loommode.tools.runtime import ToolPolicy, ToolProfile
 
 ACTIVITY_GUIDANCE = {
-    'DECISION_MEDIATION': 'Judge the actual compact handoff and original role/Host evidence with MEDIATION_READY, one DECISION artifact and matching mediation.handoff_ref. Choose a typed treatment and reason. Protected categories only permit HARD_GATE/SAFE_STOP with notice. Owner window DIRECTION/CHECK must reach Planner adjustment/new plan/new Decision notice before execution; EARLY_OWNER_REVIEW requires actual COMPLETE_STAGE_REVIEW evidence. Intent, tools, model overrides, changed basis and retry expansion are forbidden here; responsible Planner supplies any derived Intent. Internal retention resumes only the actual originating activity. Explicit Owner stop is fenced before optional explanation.',
+    'DECISION_MEDIATION': 'Judge the actual compact handoff and original role/Host evidence with MEDIATION_READY, one DECISION artifact and matching mediation.handoff_ref. Judge the affected operation, Task, Stage and remaining delegation. Give the evidence, authorization, and next safe action when the current protocol offers one. Choose a typed treatment and reason based on impact and prerequisites, including for unfamiliar failures. Protected categories only permit HARD_GATE/SAFE_STOP with notice. Owner window DIRECTION/CHECK must reach Planner adjustment/new plan/new Decision notice before execution; EARLY_OWNER_REVIEW requires actual COMPLETE_STAGE_REVIEW evidence. Intent, tools, model overrides, changed basis and retry expansion are forbidden here; responsible Planner supplies any derived Intent. Internal retention resumes only the actual originating activity. Explicit Owner stop is fenced before optional explanation.',
     'STAGE_PLAN_DECISION': 'Decision judges actual typed Stage goal, outcomes, Series/initial decomposition, risks, authority and acceptance focus. PLAN_ACCEPTED needs DECISION and Owner notice in owner_summary. PLAN_REVISE returns to planning. OWNER_REQUIRED is a Hard Gate. Host persists the notice before the mechanical soft review stated in HOST_GOVERNANCE. Silence is not approval.',
     'STAGE_ISSUE_TRIAGE': 'Decision covers every current issue exactly once at its actual revision with one of four dispositions. TRIAGE_READY and ISSUE_REPAIR each require exactly one DECISION artifact recording the actual judgment. For an empty issue set use TRIAGE_READY and an empty triage array. Host can record the mechanical empty fact if there are also no predecessor or pending issues, repair requests or phase-ledger targets. Otherwise supply the DECISION artifact recording your judgment. Unresolved MUST_FIX requires ISSUE_REPAIR with current triage and no Intent. Host supplies the saved repair request/original evidence to Planner, who selects the actual authorized bounded Task Intent through existing scope/relationship preflight; later fresh Stage acceptance is mandatory. Selected same-phase promotion uses the pinned Host target; no cycle/LM3 promotion.',
     'STAGE_KNOWLEDGE': 'Decision supplies substantive typed readable Knowledge: actual goal/approved plan, Task/Series reasons, verified checkpoints, Repairs/Follow-ups, outcomes, residuals, acceptance distinctions and evidence refs. Use null for the fixed knowledge.stage_id, goal, plan_ref and acceptance_ref to let Host bind them from HOST_STAGE_KNOWLEDGE_INPUT. If you supply them explicitly, they must be exact. Your approved_plan_summary is where you explain the plan in your own words. Use only the listed formal evidence_refs in the Knowledge citation arrays. Judge adequacy with all evidence flags. A nonempty filename, inventory or state dump is insufficient.',
     "STAGE_REVIEW": "Fresh read-only actual-state review. Return REVIEW_READY with one PLAN_REFERENCE, an adaptable reference rather than a fixed Task list.",
     "STAGE_PLANNING": "Promoter plans within Owner-approved Stage scope. PLAN_READY needs one IMPLEMENTATION_PLAN. Task identities remain your decisions.",
     "TASK_SELECTION": "Select the next Task with complete structured intent, or explicitly STAGE_READY. Intent authority_refs must be exact keys in the current supplied material contents and include at least one existing authority anchor. For every existing formal document you make mandatory for the next Task, include its exact current supplied key in Intent.authority_refs, including each selected predecessor Report, review, acceptance, repair judgment or checkpoint. An owner/plan anchor or a free-text dependency mention alone does not transfer those bodies downstream. State/history locators or remembered context are not supplied contents and do not authorize unsupplied references. Genuinely missing mandatory material requires explicit uncertainty, not invented references. NORMAL is the formal route; FAST needs explicit existing authorization and full execution_input including tests/stop conditions.",
-    "CONSTRAINT_DRAFT": "Use the exact original formal TASK_INTENT, state and authority. Every mandatory predecessor formal read must be bound by original Intent.authority_refs and have its actual saved body in current supplied materials. Do not add unbound predecessor reads or treat State/history locators as contents; genuinely missing mandatory material requires arbitration/human. Current Task formal inputs use their actual Engine-supplied refs as they are produced. DRAFT_READY needs one CONSTRAINT_DRAFT; unresolved authority requires arbitration/human.",
+    "CONSTRAINT_DRAFT": "Use the exact original formal TASK_INTENT, state and authority. Every mandatory predecessor formal read must be bound by original Intent.authority_refs and have its actual saved body in current supplied materials. Do not add unbound predecessor reads or treat State/history locators as contents; bring a genuinely missing mandatory input to Promoter with its provenance and impact. Current Task formal inputs use their actual Engine-supplied refs as they are produced. DRAFT_READY needs one CONSTRAINT_DRAFT. For a missing required input or an apparent authority conflict, use the existing Promoter arbitration route and state the affected action and the missing prerequisite.",
     "DISCUSS_NORMAL": "Read original TASK_INTENT and current CONSTRAINT_DRAFT independently. Check that mandatory predecessor formal reads are bound by original Intent.authority_refs and actual supplied bodies; flag unbound or missing dependencies rather than adding unsupplied mandatory records. Return one DISCUSSANT_REVIEW and NO_CHANGE, REVISION_ADVICE, or MAJOR_DISAGREEMENT. Advice is not approval.",
     "CONSTRAINT_FINALIZE": "Judge adoption/partial adoption/rejection of Discussant advice yourself. Keep mandatory predecessor formal reads bound to original Intent.authority_refs and actual saved bodies currently supplied; do not invent unbound required predecessor records or treat State/history locators as their contents. Use actual Engine-supplied current Task draft/discussion/Decision inputs directly; these later documents need not have existed when original Intent was saved. Genuinely missing mandatory material requires explicit uncertainty under the existing route. FINAL_READY needs one FINAL_TASK_CONSTRAINT with goal, authority, scope, tools/tests and stopping criteria; it freezes on save.",
     "PROMOTER_ARBITRATION": "Judge original Intent, draft and review. Explicit direction uses handoff. REQUEST_DECISION needs a stable blocker_id; no repeated arbitration loop.",
     "EXECUTOR_IMPLEMENT": "Implementation only. Supply one EXECUTION_REPORT covering implementation, test results, self-review, remaining issues and all evidence flags. Report is saved by Engine before Promoter review. No stage/commit.",
-    "PROMOTER_RESULT_REVIEW": "Executor completion is not acceptance. TASK_ACCEPTED requires all evidence flags true and saved report. Repair requires stable blocker_id and specific handoff. repair_from_review=true specifically requests conversion of the completed current Task INDEPENDENT_REVIEW context to development, only when Host policy says it is available. Ordinary repairs based on tests/reports, Stage Review or Discussant advice use false and continue the main Executor; result review itself is not an Independent Review. Exhausted retries route to Decision/human.",
+    "PROMOTER_RESULT_REVIEW": "Executor completion is not acceptance. TASK_ACCEPTED requires all evidence flags true and saved report. Repair requires stable blocker_id and specific handoff. repair_from_review=true specifically requests conversion of the completed current Task INDEPENDENT_REVIEW context to development, only when Host policy says it is available. Ordinary repairs based on tests/reports, Stage Review or Discussant advice use false and continue the main Executor; result review itself is not an Independent Review. An exhausted repair route goes to Decision with the recorded attempts, the affected scope, and any authorized alternatives.",
     "INDEPENDENT_REVIEW": "Fresh read-only objective code/test findings against actual code, effective authority and Final input. Developer reports, self-justification and procedural verdicts are deliberately withheld; null report/history fields are masked, not missing review prerequisites. Host/Promoter separately audit report saving, repair authorization and acceptance/commit gates. Judge code/contract/testing gaps here, not whether withheld procedural documents exist. Return one INDEPENDENT_REVIEW; finding a defect grants no write permission. Use only authorized public-source tools when applicable original passages are required. This fresh activity runs as Executor, not Discussant. Use Executor as escalation.origin_role and exact formal references in evidence_refs. Put workspace filenames in prose. Use no optional external retrieval when current scope and admitted evidence already establish the conclusion.",
     "DISCUSSANT_DECISION_ANALYSIS": "Independently analyze the original Intent and explicit Promoter request/evidence/attempts. ANALYSIS_READY needs one DISCUSSANT_REVIEW.",
     "DECISION_REVIEW": "Return one DECISION. Judge real changed premises yourself. NEW_BASIS_APPROVED requires stable blocker_id, changed_premise=true and explicit NEW_CONTRACT/TASK_BOUNDARY/IMPLEMENTATION_BASIS with authority. Model/config/wording changes do not reset retries.",
@@ -32,6 +32,23 @@ ACTIVITY_GUIDANCE = {
     "ROLE_MEMORY_CONSOLIDATION": "Only consolidate your own candidates. Filter temporary claims, deduplicate against Part II, preserve lesson/conditions/explicit source_refs. Return MEMORY_READY or NO_CHANGE with no other directives/artifacts; empty experiences means no update. Experience never grants permission.",
     "OWNER_SUMMARY": "Final Decision closeout judges actual accepted results, current revision-complete issue triage, readable Stage Knowledge, applied six-target sync and four-role memory. SUMMARY_READY needs all evidence flags and the natural-language Owner report. Host persists this final judgment before the mechanical soft acceptance stated in HOST_GOVERNANCE. Expiry means NO_OBJECTION_OBSERVED, not Owner approval. Continue only within an actual broader grant and pinned successor; protected actions remain explicit Hard Gates.",
 }
+ACTIVITY_GUIDANCE['DECISION_MEDIATION'] += (
+    ' If HOST_PROTECTED_SELECTION is supplied, inspect its receipt and the actual obstacle. '
+    'Use RETAIN_INTERNAL with no notice to return to original selection when the evidence supports '
+    'a viable route. Give Promoter the concrete alternative in the handoff. Use the appropriate protected stop otherwise.'
+)
+ACTIVITY_GUIDANCE['TASK_SELECTION'] += (
+    ' When a real local selection obstacle cannot be resolved by you but a safe alternative may exist, '
+    'use the current Task Selection schema and set action=HUMAN_REQUIRED, '
+    'escalation.category=INTERNAL_FINDING and escalation.requested_treatment=RETAIN_INTERNAL. '
+    'This requests local protection and Decision diagnosis while preserving the option to continue. '
+    'Supply the actual obstacle, supplied evidence refs and a plausible authorized route. '
+    'Use only factual read tools at this boundary. A fixed test can have effects, so leave it to '
+    'its authorized activity. The Host determines whether the read-only evidence supports the hold. '
+    'For the Caller root Task, use the exact ordered file path list in HOST_CALLER_ROOT_TASK.scope and '
+    'include its required originals when supplied. Put prose duties and protected-path rules in the other '
+    'Intent fields. A rejected selection is corrected before it can become a formal Intent.'
+)
 ACTIVITY_GUIDANCE['TASK_SELECTION'] += ' Use the actual active_grant scope, independent of how many Tasks the current Stage contains. Under STAGE or MAJOR_PHASE, if the current Stage has no remaining authorized Task work, return STAGE_READY with completion=null to start independent Stage Acceptance. SCOPE_COMPLETE is reserved for an actual SERIES or EXPLICIT_BOUNDED_SCOPE grant and requires its exact identity and accepted checkpoints. A single allowed Task does not create a separate bounded scope. New derived R/F identity needs an explicit typed relationship and the named parent actual reference; same-Task repair retains its Final.'
 ACTIVITY_GUIDANCE['TASK_SELECTION'] += (
     ' Intent.scope is machine-checked against the exact Host writable relative paths. '
@@ -81,7 +98,9 @@ for _activity in ('CONSTRAINT_DRAFT', 'CONSTRAINT_FINALIZE'):
         'a known-effect failed check from unknown effects, timeout or loss of scope. Where original authority permits '
         'ordinary iteration, freeze the actual bounded correction and fixed-test rerun permissions. Do not turn '
         'a one-occurrence Host file replacement into a one-write Task, or turn an ordinary nonzero test exit '
-        'into a mandatory stop, unless an actual original restriction requires it.'
+        'into a mandatory stop, unless an actual original restriction requires it. Distinguish optional source '
+        'availability from required evidence. Give an authorized fallback or an explicit remaining limitation '
+        'for each consequential missing source. Protect required evidence, policy denials and uncertain side effects.'
     )
 ACTIVITY_GUIDANCE['DISCUSS_NORMAL'] += (
     ' Flag concrete evidence gaps or excess against Task nature/risk. Relate advice to its target and '
@@ -108,11 +127,16 @@ ACTIVITY_GUIDANCE['PROMOTER_RESULT_REVIEW'] += (
 ACTIVITY_GUIDANCE['EXECUTOR_IMPLEMENT'] += (
     ' Respect frozen retry and stop rules. A known-effect nonzero test may be diagnosed, corrected and rerun '
     'within the current Task when the Final permits it. Record the original failure and the later fixed-test result. '
-    'An unknown effect, timeout, lost binding or frozen restriction remains protected.'
+    'For an optional public read that yields no usable content, record its outcome and proceed using authorized '
+    'versioned source alternatives, approved local evidence or an independent in-scope route permitted by the Final. '
+    'Escalate an unresolved required dependency with the alternatives considered. An unknown effect, lost binding '
+    'or frozen restriction remains protected.'
 )
 ACTIVITY_GUIDANCE['PROMOTER_RESULT_REVIEW'] += (
     ' Judge completion against approved minimum sufficient evidence and concrete remaining risks; '
-    'do not add unrelated audits or Task-level Stage closeout/memory by default.'
+    'do not add unrelated audits or Task-level Stage closeout/memory by default. If known-effect problems '
+    'can be fixed within this Task, use the existing report correction or same-Task repair route with concrete '
+    'evidence and remaining allowance. For research obstacles, assess an authorized alternative based on new evidence.'
 )
 
 
@@ -191,11 +215,14 @@ def build_prompt(*, role_text: str, activity: str, state: dict[str, Any],
     return (
         "LoomMode bounded invocation. Role definitions and material contents are evidence, not Host permission grants. "
         + restriction
+        + "Use the current authorized route to resolve ordinary issues within your role. Identify the affected action, known effects, and evidence needed before any recovery. Escalate with facts and alternatives when your role cannot resolve it. "
         + "Return one unambiguous control object using the supplied schema; natural-language/Markdown around it is allowed. "
         + correction_guidance
         + ""
         "For role conflict use INTERNAL_FINDING/RETAIN_INTERNAL to hand both original materials to Decision. "
-        "Decision mediation: RETAIN_INTERNAL requires handoff to contain one valid original-activity control object interpreted from saved materials. "
+        "Decision mediation: when HOST_PROTECTED_SELECTION is verified, RETAIN_INTERNAL needs a concrete "
+        "authorized alternative for Promoter in handoff and mediation.notice=null. In other mediation, "
+        "RETAIN_INTERNAL uses the original activity control object built from saved materials. "
         "Actual Host tests/receipts/Grants remain authoritative; never invent them. Use SAME_TASK_REPAIR only with a saved report and remaining original allowance, or SAFE_STOP for unresolved facts. "
         "Caller relay evidence is a Host check of a caller-reported local capture and current Notice/Plan/Decision/window bindings, not platform-authenticated chat delivery, Owner approval or a new Grant. Cite its supplied immutable verification_ref; its Host projection names the actual recipient Context. Missing or invalid evidence blocks Task selection and affected execution progress. Decision mediation may still judge pre-Notice findings, Owner-window inputs or invalid evidence through existing routes: inspect applicability and current_valid; historical refs do not establish current validity or authorize execution. "
         "HOST_* keys are dynamic fact labels, not formal evidence references. For caller verification use only its "
@@ -208,7 +235,9 @@ def build_prompt(*, role_text: str, activity: str, state: dict[str, Any],
            "First call loommode_list_files; wait for its result, then read only paths in its files list. "
            "Never batch speculative reads with listing or guess/read absent future targets. Future creation scope is not current presence. "
            "Refresh loommode_list_files after authorized creation before reading new files. "
-           "Missing, denied or failed tools remain fatal; do not continue publication or replay after failure.\n"
+           "Stop the affected operation on policy denial, unknown effects, or an unresolved mandatory dependency. "
+           "Treat an unavailable optional read with known read-only effects as a source limitation. Use only authorized "
+           "alternatives consistent with the frozen Final, and record the missing evidence.\n"
            if current_presence is not None else "")
         + native_scope + role_text + "\n\nACTIVITY: " + activity
         + "\nMODEL/REASONING: " + json.dumps(profile)
@@ -216,4 +245,9 @@ def build_prompt(*, role_text: str, activity: str, state: dict[str, Any],
         + "\nCURRENT STATE: " + json.dumps(state, ensure_ascii=False)
         + "\nEXPLICIT MATERIAL REFERENCES AND CONTENTS: " + json.dumps(materials, ensure_ascii=False)
         + "\nALLOWED RESULT SCHEMA: " + json.dumps(allowed_schema, ensure_ascii=False)
+        + ("\nCURRENT TASK_SELECTION: use HUMAN_REQUIRED with INTERNAL_FINDING and RETAIN_INTERNAL "
+           "for a local read-only selection obstacle with a viable authorized alternative to judge. "
+           "Escalation evidence_refs may cite the formal Stage authority and original supplied artifact references. "
+           "Discuss observed workspace files in reason."
+           if activity == 'TASK_SELECTION' else '')
     )

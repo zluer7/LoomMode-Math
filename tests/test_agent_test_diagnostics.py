@@ -159,6 +159,25 @@ class AgentTestDiagnosticsTests(unittest.TestCase):
         self.assertEqual(engine.state.in_flight_activity,'STAGE_REVIEW')
         self.assertEqual(json.loads(engine.store.path.read_text())['last_result']['safe_observation']['transport_timing'],timing)
         self.assertNotIn(secret,engine.artifacts.read(reference))
+        self.assertTrue(saved['host_frames'])
+        self.assertTrue(all(set(row) == {'module', 'function', 'line'} for row in saved['host_frames']))
+        self.assertTrue(any(row['module'] == 'workflow/engine.py' for row in saved['host_frames']))
+
+    def test_material_projection_failure_is_identified_and_keeps_dispatch_protected(self):
+        from tests.workflow_support import make_engine
+        from loommode.workflow.errors import WorkflowError
+        engine, participants = make_engine(self.root / 'material-failure', [], grant=False)
+        self.addCleanup(engine._test_windows.close)
+        engine._unwrapped_step()
+        with patch.object(engine, '_materials', side_effect=WorkflowError('SYNTHETIC_PRIVATE_INPUT')),                 patch.object(participants, 'invoke') as invoke:
+            with self.assertRaisesRegex(WorkflowError, 'Workflow activity failed'):
+                engine._unwrapped_step()
+            invoke.assert_not_called()
+        state = engine.state
+        self.assertEqual((state.current_node, state.in_flight_activity), ('FAILED', 'STAGE_REVIEW'))
+        receipt = engine.artifacts.read(state.artifact_refs['HOST_STAGE_FAILURE'][-1])
+        self.assertEqual(json.loads(receipt)['observation']['stage'], 'materials')
+        self.assertNotIn('SYNTHETIC_PRIVATE_INPUT', receipt)
 
     def test_caller_clamps_turn_and_global_deadlines_without_refund(self):
         import time
