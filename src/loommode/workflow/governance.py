@@ -54,6 +54,7 @@ class ScopeGrant:
     series_ids: tuple[str, ...] = ()
     task_ids: tuple[str, ...] = ()
     relationships: tuple[tuple[str, str], ...] = ()
+    open_ended: bool = False
 
     @classmethod
     def from_authority(cls, reference, content):
@@ -64,7 +65,7 @@ class ScopeGrant:
             raise WorkflowError("broader scope requires explicit structured Owner grant") from exc
         keys = {"origin", "scope", "scope_id", "project", "workspace", "major_phase",
                 "stage_ids", "series_ids", "task_ids", "relationships"}
-        if not isinstance(value, dict) or set(value) != keys or value["origin"] != "OWNER_SCOPE_GRANT":
+        if not isinstance(value, dict) or not keys <= set(value) <= keys | {'open_ended'} or value["origin"] != "OWNER_SCOPE_GRANT":
             raise WorkflowError("explicit Owner grant representation required")
         for key in ("stage_ids", "series_ids", "task_ids"):
             if not isinstance(value[key], list) or any(not isinstance(v, str) for v in value[key]) or len(value[key]) != len(set(value[key])):
@@ -75,7 +76,8 @@ class ScopeGrant:
             raise WorkflowError('Owner grant workspace must be an explicitly absolute path')
         grant = cls(value["scope"], value["scope_id"], reference, digest(content), value["project"],
                     str(Path(value["workspace"]).resolve()), value["major_phase"], tuple(value["stage_ids"]),
-                    tuple(value["series_ids"]), tuple(value["task_ids"]), tuple(value["relationships"].items()))
+                    tuple(value["series_ids"]), tuple(value["task_ids"]), tuple(value["relationships"].items()),
+                    value.get('open_ended', False))
         grant.validate()
         return grant
 
@@ -86,10 +88,16 @@ class ScopeGrant:
             identity(value)
         if not self.stage_ids or not Path(self.workspace).is_absolute():
             raise WorkflowError("grant requires workspace and finite Stage membership")
+        if type(self.open_ended) is not bool or (self.open_ended and (
+                self.scope != 'MAJOR_PHASE' or self.series_ids or self.task_ids or self.relationships)):
+            raise WorkflowError('open continuation requires explicit ordinary Major Phase authority')
         for stage in self.stage_ids:
             cycle, phase, _ = stage_tuple(stage)
             if self.major_phase != f"{cycle}-{phase}":
                 raise WorkflowError("grant crosses Major Phase")
+        if self.open_ended and any(right != self._next_number(left)
+                                   for left, right in zip(self.stage_ids, self.stage_ids[1:])):
+            raise WorkflowError('open continuation requires consecutively ordered initial Stages')
         if any(not any(re.fullmatch(re.escape(stage) + r'-[A-Za-z]+', series) for stage in self.stage_ids) for series in self.series_ids):
             raise WorkflowError("Series outside declared Stage membership")
         if self.scope in {"TASK", "STAGE", "SERIES"} and len(self.stage_ids) != 1:
@@ -113,10 +121,38 @@ class ScopeGrant:
             if not re.search(r'-[RF][0-9]+$', child) or original_task_id(child) != original_task_id(parent):
                 raise WorkflowError('derived Task relationship must retain the original Task stem')
 
+    @staticmethod
+    def _next_number(stage):
+        prefix, number = re.fullmatch(r'(.*[A-Za-z])([0-9]+)', stage).groups()
+        return f'{prefix}{int(number) + 1}'
+
+    def contains_stage(self, stage):
+        if stage in self.stage_ids:
+            return True
+        if not self.open_ended:
+            return False
+        if not isinstance(stage, str):
+            return False
+        prefix, first = re.fullmatch(r'(.*[A-Za-z])([0-9]+)', self.stage_ids[-1]).groups()
+        match = re.fullmatch(re.escape(prefix) + r'([1-9][0-9]*)', stage)
+        return bool(match and int(match[1]) > int(first))
+
+    def next_stage(self, stage):
+        if stage in self.stage_ids:
+            position = self.stage_ids.index(stage) + 1
+            if position < len(self.stage_ids):
+                return self.stage_ids[position]
+        if self.open_ended and self.contains_stage(stage):
+            return self._next_number(stage)
+        return None
+
     def contains(self, task, *, stage=None, relationship_check=True):
         identity(task)
+        if stage is None and self.open_ended:
+            match = re.fullmatch(r'(.+)-[A-Za-z]+[0-9]+(?:-[RF][0-9]+)?', task)
+            stage = match[1] if match else None
         stages = (stage,) if stage else self.stage_ids
-        if any(s not in self.stage_ids for s in stages):
+        if any(not self.contains_stage(s) for s in stages):
             return False
         if not any(re.fullmatch(re.escape(s) + r'-[A-Za-z]+[0-9]+(?:-[RF][0-9]+)?', task) for s in stages):
             return False
@@ -133,6 +169,8 @@ class ScopeGrant:
 
     def as_dict(self):
         value = asdict(self)
+        if not self.open_ended:
+            value.pop('open_ended')
         for key in ("stage_ids", "series_ids", "task_ids"):
             value[key] = list(value[key])
         value["relationships"] = dict(value["relationships"])

@@ -10,6 +10,8 @@
 
 随委托明确题面来源和版本、全部量词与边界、允许依赖、要写入的独立目录，以及是否允许公开检索及合规读取原文。需要 Lean 或计算证书时指定版本和验收证据。普通书面证明走 `prepare` 一键装配。检索和动态后继需要在启动前通过受管配置固定额外授权，见新设备指南的组合场景。[启动与接续技术指南](LoomMode_Math_Phase1_Startup.md) · [组合场景](New_Device_Verification_Guide.md)
 
+需要团队在初始阶段之后继续自行安排阶段时，在整体授权中明确允许开放式 Major Phase，并说明可复用的任务范围、工具和检索边界。Decision 在每个正式收束点判断目标是否已完成，Host 在仍有合法工作时接续下一顺序 Stage。有限授权按原阶段范围执行。 [开放式委托配置](LoomMode_Math_Phase1_Startup.md)
+
 ## 查询、暂停与恢复
 
 保持原 Windows 前台 Host 进程运行。用户可在聊天里说“查询当前任务、已接受成果、实际耗用及等待事项”“暂停并等到当前工作归并”或“用原授权恢复同一运行”。协调者用原绑定和实际 endpoint 调用 `status`、`pause`、`resume`。`PAUSE_PENDING` 等待 Worker 归并，`PAUSED` 确认已暂停。暂停期间 Writer 仍归原 Host。实际设定的期限和明确审阅窗口继续计时。遇到需要立即止停的情况，使用适用的 Canonical Owner 异议或紧急暂停入口。

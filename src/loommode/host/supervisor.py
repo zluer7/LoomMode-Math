@@ -105,6 +105,7 @@ class SupervisorHost:
         self._stage_candidates = {}
         self._completed_stages = []
         self._phase_caller = None
+        self._open_phase_candidate = None
         self.host.windows.notify = lambda: self._queue.put(_WINDOW_WAKE)
 
     def bind_phase_caller(self, caller):
@@ -281,14 +282,34 @@ class SupervisorHost:
                 'owner_accepted': engine.state.owner_accepted, 'checkpoints': dict(engine.state.task_checkpoint_refs)})
         if grant.scope not in {'MAJOR_PHASE', 'EXPLICIT_BOUNDED_SCOPE'}:
             return False
+        if grant.open_ended:
+            closeout = engine.artifacts.read_json(engine.state.stage_closeout_ref)
+            conclusion = closeout.get('completion')
+            if conclusion == 'GOAL_MET':
+                if not engine.state.scope_completion:
+                    with self.host._managed_operation(self), self.host._exclusive():
+                        result = {'scope': grant.scope, 'scope_id': grant.scope_id,
+                                  'goal_met': True, 'decision_ref': engine.state.stage_closeout_ref}
+                        ref = engine._save_artifact(engine.state, 'DECISION', json.dumps(result))
+                        engine.state.scope_completion = {**result, 'result_ref': ref}
+                        engine.store.save(engine.state)
+                        self.host._persist_delegation()
+                return False
+            if conclusion != 'CONTINUE':
+                raise WorkflowError('open Phase requires the actual Decision goal status')
         remaining = [stage for stage in grant.stage_ids if stage not in {row['stage_id'] for row in self._completed_stages}]
-        if not remaining:
+        next_stage = remaining[0] if remaining else grant.next_stage(engine.state.stage_id) if grant.open_ended else None
+        if next_stage is None:
             if len(grant.stage_ids) > 1 and not engine.state.scope_completion:
                 self._complete_broader_scope(grant)
             return False
         if self._operation or self._pending:
             raise WorkflowError('Stage handoff requires joined Worker and empty dispatch slot')
-        pair = self._stage_candidates.get(remaining[0])
+        pair = self._stage_candidates.get(next_stage)
+        if pair is None and grant.open_ended and next_stage not in grant.stage_ids and self._open_phase_candidate:
+            candidate = self._open_phase_candidate(next_stage)
+            self._validate_candidate_runtime(candidate)
+            pair = candidate, self._candidate_digest(candidate)
         if not pair:
             raise WorkflowError('authorized successor is not explicitly registered/pinned')
         candidate, expected = pair

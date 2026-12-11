@@ -13,7 +13,8 @@ from loommode.host.canonical import CanonicalFactoryContext, validate_binding, _
 from loommode.host.ownership import WorkspaceLease
 from loommode.workflow.errors import WorkflowError
 from loommode.workflow.state import StateStore
-from loommode.codex.errors import LoomModeError
+from loommode.codex.app_server import AppServerClient, read_account_usage
+from loommode.codex.errors import ErrorCategory, LoomModeError
 
 
 def sha(path):
@@ -21,6 +22,31 @@ def sha(path):
 
 
 class PublicBootstrapTests(unittest.TestCase):
+    def test_subscription_read_recovers_only_one_correlated_rpc_failure(self):
+        cases = (
+            ([{'id': 1, 'error': {'code': -32000, 'message': 'upstream unavailable'}},
+              {'id': 2, 'result': {'ordinaryUsageAllowed': True}}], 2, True, None),
+            ([{'id': 1, 'result': {'ordinaryUsageAllowed': False}}], 1, False, None),
+            ([{'id': 1, 'error': {'code': -32000, 'message': 'login required'}}], 1, None, ErrorCategory.AUTH_ERROR),
+            ([LoomModeError(ErrorCategory.TRANSPORT_ERROR, 'uncorrelated read')], 1, None, ErrorCategory.TRANSPORT_ERROR),
+            ([{'id': 1, 'error': {'code': -32000}}, {'id': 2, 'error': {'code': -32000}}],
+             2, None, ErrorCategory.TRANSPORT_ERROR),
+        )
+        for replies, sent, allowed, error in cases:
+            with self.subTest(sent=sent, allowed=allowed, error=error):
+                client = AppServerClient(('test-peer',), self.root)
+                with (patch.object(client, '_send') as send,
+                      patch.object(client, '_receive', side_effect=replies)):
+                    if error is None:
+                        self.assertIs(read_account_usage(client)['ordinaryUsageAllowed'], allowed)
+                    else:
+                        with self.assertRaises(LoomModeError) as guard:
+                            read_account_usage(client)
+                        self.assertEqual(guard.exception.record.category, error)
+                requests = [call.args[0] for call in send.call_args_list]
+                self.assertEqual([r['method'] for r in requests], ['account/rateLimits/read'] * sent)
+                self.assertEqual([r['id'] for r in requests], list(range(1, sent + 1)))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='loommode-public-bootstrap-')
         self.root = Path(self.temp.name)
@@ -188,6 +214,31 @@ class PublicBootstrapTests(unittest.TestCase):
         self.save()
         return successor
 
+    def test_canonical_output_handles_unicode_under_legacy_redirect_encoding(self):
+        from io import BytesIO, TextIOWrapper
+        from unittest.mock import Mock
+        from loommode.host.canonical import main
+
+        binding = self.root / 'Inputs' / 'encoding-test.json'
+        binding.write_text('{}', encoding='utf-8')
+        raw = BytesIO()
+        with TextIOWrapper(raw, encoding='gbk') as output:
+            client = Mock()
+            client.request.return_value = {'status': 'FACTS', 'summary': 'Erd\u0151s'}
+            client.created = False
+            with patch('sys.stdout', output), patch('loommode.host.canonical.open_canonical', return_value=client):
+                self.assertEqual(main(['--binding', str(binding), '--op', 'status']), 0)
+            self.assertEqual(json.loads(raw.getvalue().decode('utf-8'))['summary'], 'Erd\u0151s')
+
+    def test_public_phase_preflight_rejects_a_preexisting_ledger_without_modifying_it(self):
+        self.phase_config()
+        ledger = self.root / 'Records' / 'Issue-Ledger' / 'FX' / 'A' / 'Major-Phase.json'
+        ledger.parent.mkdir(parents=True)
+        ledger.write_bytes(b'prior ledger')
+        with self.assertRaisesRegex(WorkflowError, 'existing Major Phase ledger'):
+            self.inspect()
+        self.assertEqual(ledger.read_bytes(), b'prior ledger')
+
     def test_public_phase_preflight_rejects_budget_reset_and_unpinned_successor(self):
         successor = self.phase_config()
         facts = self.inspect()
@@ -304,6 +355,22 @@ class PublicBootstrapTests(unittest.TestCase):
             self.assertEqual(caller.reserve('prefix')[0], 1)
             deadline = caller.monotonic_deadline
 
+            # Exercise the actual Phase target and guarded promotion used in the live failure.
+            key = 'MAJOR_PHASE_ISSUE_LEDGER'
+            ledger = engine.artifacts.targets[key]
+            self.assertEqual(engine.artifacts.authorities[key], {grant.authority_ref})
+            self.assertEqual(json.loads(ledger.read_bytes()), {'major_phase': 'FX-A', 'issues': {}})
+            self.assertEqual(supervisor._stage_candidates['FX-A2'][0].artifacts.targets[key], ledger)
+            issue = 'FX-A1-I1'
+            engine.state.stage_issues[issue] = {'issue_id': issue, 'origin_ref': 'owner', 'revision': 1,
+                                                 'status': 'OPEN', 'summary': 'Continue the open research.'}
+            from tests.workflow_support import response
+            answer = response(Node.STAGE_ISSUE_TRIAGE, 'TRIAGE_READY', triage=[
+                {'issue_id': issue, 'revision': 1, 'disposition': 'PROMOTE_TO_MAJOR_PHASE',
+                 'reason': 'Carry this verified open research obligation to the successor.'}])
+            engine._guard_route(engine.state, Node.STAGE_ISSUE_TRIAGE, answer, Node.STAGE_MACHINE_CLOSE)
+            self.assertEqual(json.loads(ledger.read_bytes())['issues'][issue]['source_stage'], 'FX-A1')
+
             # Seed only the closeout boundary. The companion Supervisor test drives
             # the full review, acceptance, window and close workflow separately.
             engine.state.stage_closeout_ref = engine.artifacts.save('DECISION', 'Fixture closeout.')
@@ -320,6 +387,7 @@ class PublicBootstrapTests(unittest.TestCase):
                 original = caller.events()
                 self.assertTrue(supervisor._handoff())
             self.assertEqual(engine.state.stage_id, 'FX-A2')
+            self.assertEqual(engine.artifacts.target_digests[key], sha(ledger))
             self.assertEqual({node: engine.soft_window_seconds(node) for node in WINDOW_NODES},
                              {Node.SOFT_REVIEW_WAIT: 90, Node.SOFT_ACCEPTANCE_WAIT: 120})
             self.assertIs(engine.roles.adapter, adapter)
@@ -344,6 +412,167 @@ class PublicBootstrapTests(unittest.TestCase):
                 caller.reserve('new-stage-extra')
         finally:
             client.owner.close()
+
+    def test_open_phase_hands_off_beyond_last_configured_stage(self):
+        from loommode.host.canonical import open_canonical
+        from loommode.host.requests import DelegationRequest
+        from tools.agent_test_setup import prepare_phase, put
+
+        successor = self.phase_config()
+        source = self.root / 'Inputs'
+        grant_pin = self.value['authorities']['phase-grant']
+        path = Path(grant_pin['path'])
+        grant_body = json.loads(path.read_bytes())
+        path.write_text(json.dumps({**grant_body, 'open_ended': True}), encoding='utf-8')
+        grant_pin['sha256'] = sha(path)
+        config = json.loads(successor.read_bytes())
+        config['authorities']['phase-grant'] = grant_pin
+        successor.write_text(json.dumps(config), encoding='utf-8')
+        phase = self.value.pop('phase')
+        phase['successors'][0]['config']['sha256'] = sha(successor)
+        first = {'config': put(source / 'open-root.json', self.value), 'request': phase['request']}
+        receipts = [put(source / f'open-stage-{index}.json', {
+            'origin': 'ONE_TASK_SETUP_CONFIGURATION_ONLY', 'active': True,
+            'config': item['config'], 'request_pin': item['request'],
+        }) for index, item in enumerate([first, *phase['successors']], 1)]
+        request_path = source / 'open-phase.json'
+        put(request_path, {'origin': 'LOOMMODE_PHASE_SETUP_REQUEST', 'scope_grant_ref': 'phase-grant',
+                           'stages': receipts})
+        target = self.root / 'PhaseInputs'
+        prepare_phase(request_path, target,
+                      owner_source_sha256=self.value['authorities']['owner-original']['sha256'])
+        binding = json.loads((target / 'canonical-binding.json').read_bytes())
+        client = open_canonical(binding)
+        try:
+            supervisor = client.supervisor
+            engine = supervisor.host.engine
+            caller = supervisor._phase_caller
+            grant = caller.grant
+            lease = engine._workspace_writer_lease
+            adapter = engine.roles.adapter
+            request = DelegationRequest.from_snapshot(supervisor.entry.query(), 'major_phase', scope_id=grant.scope_id,
+                                                      authority_ref=grant.authority_ref,
+                                                      authority_sha256=grant.authority_sha256)
+            supervisor.start(request)
+
+            def close_stage(conclusion):
+                state = engine.state
+                state.stage_closeout_ref = engine.artifacts.save('DECISION', json.dumps({'completion': conclusion}))
+                state.stage_knowledge_ref = engine.artifacts.save('STAGE_KNOWLEDGE', 'Fixture Stage knowledge.')
+                state.artifact_refs['STAGE_RECORD'] = [engine.artifacts.save('STAGE_RECORD', 'Fixture Stage Record.')]
+                state.machine_close_ready = state.stage_closed = True
+                engine.store.save(state)
+                with supervisor._condition:
+                    return supervisor._handoff()
+
+            self.assertEqual(caller.reserve('prefix')[0], 1)
+            caller.append('claim', 'prefix')
+            ledger = caller.events()
+            for stage in ('FX-A2', 'FX-A3', 'FX-A4'):
+                self.assertTrue(close_stage('CONTINUE'))
+                self.assertEqual(engine.state.stage_id, stage)
+                self.assertTrue(grant.contains(f'{stage}-A1', stage=stage))
+                self.assertFalse(grant.contains('FX-B1-A1'))
+                self.assertIs(engine._workspace_writer_lease, lease)
+                self.assertIs(engine.roles.adapter, adapter)
+                self.assertEqual(caller.events(), ledger)
+                self.assertEqual(caller.task, f'{stage}-A1')
+            self.assertFalse(close_stage('GOAL_MET'))
+            self.assertTrue(engine.state.scope_completion['goal_met'])
+            self.assertEqual(caller.events(), ledger)
+        finally:
+            client.owner.close()
+
+    def test_host_audited_incomplete_tasks_resolve_only_through_covered_followup(self):
+        from unittest.mock import Mock
+        from loommode.workflow.checkpoints import _resolve_bounded_followups
+
+        records = {}
+        artifacts = Mock(spec=['read_json', 'assert_task_reference'])
+        artifacts.read_json.side_effect = records.__getitem__
+        refs = {kind: [] for kind in ('HOST_REPORT_OUTPUT_BINDING', 'DECISION_HANDOFF', 'DECISION_MEDIATION_RESULT')}
+        rows, entries = {}, []
+        for task, parent, path in [('A1', None, 'frontier.md'), ('A2', 'A1', 'experiments.py')]:
+            binding = {'intent_ref': task + '-intent', 'task_id': task, 'scope': [path]}
+            records[task + '-out'] = {
+                'origin': 'HOST_ROLE_OUTPUT', 'activity': 'EXECUTOR_IMPLEMENT', 'task_id': task,
+                'result': {'action': 'HUMAN_REQUIRED'},
+                'invocation': {'host_execution_evidence': {
+                    'origin': 'HOST_EXECUTOR_EXECUTION_EVIDENCE', 'binding': binding,
+                    'policy_json': json.dumps({'binding': binding, 'workspace': 'fixture',
+                                               'native_shell_available_for_implementation': False,
+                                               'executor_only_replace_file': True, 'writable_paths': [path]}),
+                    'adapter_receipt': {'success': True, 'terminal_status': 'completed',
+                                        'tool_audit': [{'operation': 'replace_file', 'target': path,
+                                                        'workspace': 'fixture', 'result': 'success'}]},
+                }},
+            }
+            records[task + '-failure'] = records[task + '-out']['result']
+            for kind, suffix, value in [
+                ('HOST_REPORT_OUTPUT_BINDING', '-binding', {'origin': 'HOST_REPORT_OUTPUT_BINDING',
+                 'report_result_ref': task + '-failure', 'role_output_ref': task + '-out'}),
+                ('DECISION_HANDOFF', '-handoff', {'origin': 'HOST_INTERNAL_ESCALATION',
+                 'origin_activity': 'EXECUTOR_IMPLEMENT', 'category': 'INTERNAL_FINDING',
+                 'permissions_expanded': False, 'original_result_ref': task + '-failure'}),
+                ('DECISION_MEDIATION_RESULT', '-decision', {'action': 'MEDIATION_READY',
+                 'mediation': {'outcome': 'FOLLOWUP_DECOMPOSITION', 'handoff_ref': task + '-handoff'}}),
+            ]:
+                records[task + suffix] = value
+                refs[kind].append(task + suffix)
+            rows[task] = {'relationship': ({'kind': 'FOLLOWUP', 'parent_task_id': parent,
+                           'parent_ref': parent + '-report'} if parent else None),
+                          'intent_ref': task + '-intent', 'closure_required': True, 'acceptance_refs': [],
+                          'checkpoint_ref': None, 'failure_refs': [task + '-failure'],
+                          'evidence_refs': [task + '-report']}
+        for child, parent in [('A2', 'A1'), ('A3', 'A2')]:
+            entries.append(('TASK_INTENT', None, child, None,
+                            {'authority_refs': [parent + '-report', parent + '-decision']}))
+        rows['A3'] = {'checkpoint_ref': 'checkpoint', 'relationship': {'kind': 'FOLLOWUP',
+                      'parent_task_id': 'A2', 'parent_ref': 'A2-report'}}
+        checkpoint = {'origin': 'HOST_COMMIT_RECEIPT', 'receipt': {'final_status': '',
+                       'staged_files': ['frontier.md', 'experiments.py']}}
+        records['checkpoint'] = checkpoint
+
+        verified = copy.deepcopy(rows)
+        _resolve_bounded_followups(artifacts, verified, entries, refs)
+        self.assertEqual([verified[task]['disposition'] for task in ('A1', 'A2')],
+                         ['RESOLVED_BY_FOLLOWUP', 'RESOLVED_BY_FOLLOWUP'])
+        self.assertIsNone(verified['A1']['checkpoint_ref'])
+        checkpoint['receipt']['staged_files'] = ['frontier.md']
+        _resolve_bounded_followups(artifacts, rows, entries, refs)
+        self.assertTrue(rows['A1']['closure_required'])
+        self.assertTrue(rows['A2']['closure_required'])
+
+    def test_correlated_read_only_closeout_overload_uses_one_fresh_accounted_invocation(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+        from loommode.codex.adapter import AdapterTurnResult
+        from loommode.codex.errors import ErrorCategory, ErrorRecord
+        from loommode.roles.runtime import run_handoff
+        from loommode.tools.runtime import ToolProfile
+        from loommode.workflow.transitions import Node
+
+        unavailable = AdapterTurnResult(False, 'thread', 'failed-turn', 'failed', None, (), (), 1,
+                    ErrorRecord(ErrorCategory.TURN_FAILED, 'capacity', details={
+                        'status': 'failed', 'turn_error': {'codexErrorInfo': 'serverOverloaded'}}), ())
+        ready = replace(unavailable, success=True, turn_id='completed-turn', terminal_status='completed',
+                        structured_result={'action': 'SUMMARY_READY'}, error=None)
+        adapter = Mock()
+        adapter.last_safe_observation = {'stage': 'terminal_publication', 'terminal_status': 'failed',
+                                         'thread_correlated': True, 'turn_correlated': True}
+        adapter.run_turn.side_effect = [unavailable, ready]
+        with patch('loommode.roles.runtime.sleep'):
+            reply = run_handoff(adapter, node=Node.OWNER_SUMMARY, state={}, thread_id='thread', model='fixture', reasoning_effort='low',
+                                tool_profile=ToolProfile.READ_ONLY_REVIEW)
+        self.assertEqual(adapter.run_turn.call_count, 2)
+        self.assertEqual(reply.metadata['host_read_only_retry']['first_turn_id'], 'failed-turn')
+
+        adapter.reset_mock()
+        adapter.run_turn.side_effect = [replace(unavailable, tool_audit=(Mock(tool='loommode_read_file'),))]
+        with patch('loommode.roles.runtime.sleep'), self.assertRaisesRegex(WorkflowError, 'Adapter invocation failed'):
+            run_handoff(adapter, node=Node.OWNER_SUMMARY, state={}, thread_id='thread', model='fixture', reasoning_effort='low',
+                        tool_profile=ToolProfile.READ_ONLY_REVIEW)
+        self.assertEqual(adapter.run_turn.call_count, 1)
 
     @staticmethod
     def followup_grant(workspace):

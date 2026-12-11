@@ -63,7 +63,7 @@ class WorkflowEngine:
             if ref not in self.authority:
                 raise WorkflowError("Owner scope grant reference unavailable")
             grant = ScopeGrant.from_authority(ref, self.authority[ref])
-            if grant.project != state.project or state.stage_id not in grant.stage_ids or grant.workspace != workspace:
+            if grant.project != state.project or not grant.contains_stage(state.stage_id) or grant.workspace != workspace:
                 raise WorkflowError("scope grant Project/Stage mismatch")
             self.scope_grants[ref] = grant
         cycle, phase, _ = stage_tuple(state.stage_id)
@@ -112,7 +112,7 @@ class WorkflowEngine:
             raise ScopeRejected("actual Owner grant bytes changed")
         policy = getattr(self.executor, 'stage_policy', None)
         actual_workspace = str(policy.workspace.resolve()) if policy else self.stage_grant.workspace
-        if (result.project != self.state.project or self.state.stage_id not in result.stage_ids
+        if (result.project != self.state.project or not result.contains_stage(self.state.stage_id)
                 or result.workspace != actual_workspace or result.workspace != self.stage_grant.workspace):
             raise ScopeRejected('actual Owner grant Project/Stage/workspace binding changed')
         if result.scope not in {'TASK', 'STAGE'} and self.scope_grants.get(result.authority_ref) != result:
@@ -156,7 +156,7 @@ class WorkflowEngine:
         else:
             raise ScopeRejected("Series/Major Phase/bounded delegation requires its own actual Owner grant")
         grant.validate()
-        if self.state.stage_id not in grant.stage_ids:
+        if not grant.contains_stage(self.state.stage_id):
             raise ScopeRejected("current Stage outside selected Owner grant")
         if grant.workspace != self.stage_grant.workspace:
             raise ScopeRejected('actual Owner grant workspace mismatch')
@@ -729,6 +729,20 @@ class WorkflowEngine:
             materials['HOST_STAGE_ISSUE_REPAIR'] = json.dumps({'request_ref':ref,
                 'current_issues':state.stage_issues,'decision_triage':state.issue_triage,
                 'duty':'Planner owns the actual authorized repair Intent and named-parent evidence. Unresolved must-fix prevents Stage close; repaired work requires new fresh Stage acceptance.'},ensure_ascii=False)
+        if node == Node.STAGE_ISSUE_TRIAGE:
+            key = 'MAJOR_PHASE_ISSUE_LEDGER'
+            authorities = self.artifacts.authorities.get(key, set())
+            materials['HOST_PHASE_ISSUE_PROMOTION'] = json.dumps({
+                'available': key in self.artifacts.target_digests and len(authorities) == 1,
+                'major_phase': self.grant().major_phase,
+                'guidance': 'When unavailable, choose another truthful disposition. '
+                            'Use ordinary issue repair for actual Stage defects.',
+            }, ensure_ascii=False)
+        if node == Node.OWNER_SUMMARY and self.grant().open_ended:
+            materials['HOST_OPEN_PHASE_CLOSEOUT'] = (
+                'On SUMMARY_READY set completion to CONTINUE when the overall Owner goal remains open. '
+                'Use GOAL_MET only when actual independently accepted evidence resolves that overall goal. '
+                'The Host binds the next Stage under the same grant; do not name a new task or request Owner approval.')
         if node == Node.STAGE_MACHINE_CLOSE:
             materials["HOST_WORKFLOW_PHASE"] = json.dumps({
                 "current_activity": node.value,
@@ -780,7 +794,9 @@ class WorkflowEngine:
             grant = self.grant()
             if (predecessor.get('origin') != 'HOST_PREDECESSOR_STAGE_INPUT'
                     or predecessor.get('target_stage') != state.stage_id
-                    or predecessor.get('source_stage') not in set(grant.stage_ids) - {state.stage_id}
+                    or not grant.contains_stage(predecessor.get('source_stage', ''))
+                    or predecessor['source_stage'] == state.stage_id
+                    or (grant.open_ended and grant.next_stage(predecessor['source_stage']) != state.stage_id)
                     or predecessor.get('authority_ref') != grant.authority_ref
                     or predecessor.get('authority_sha256') != grant.authority_sha256):
                 raise WorkflowError('Stage predecessor evidence does not bind the current broader grant')
@@ -806,6 +822,15 @@ class WorkflowEngine:
                     for key in ('report_ref', 'checkpoint_ref'):
                         original = row[key]
                         originals[original] = self.artifacts.read(original)
+        if originals and self.grant().scope == 'MAJOR_PHASE':
+            key = 'MAJOR_PHASE_ISSUE_LEDGER'
+            if key in self.artifacts.target_digests:
+                path = self.artifacts.targets[key]
+                ledger = self.artifacts.read_json(f'{path}#sha256={self.artifacts.target_digests[key]}')
+                originals['HOST_MAJOR_PHASE_OPEN_ISSUES'] = json.dumps({
+                    key: issue for key, issue in ledger['issues'].items()
+                    if issue['status'] == 'OPEN'
+                }, ensure_ascii=False)
         return originals
 
     def _knowledge_binding(self, state):
@@ -1017,7 +1042,7 @@ class WorkflowEngine:
         value['relationships'] = tuple(value['relationships'].items())
         grant = ScopeGrant(**value)
         grant.validate()
-        if (grant.project != self.state.project or self.state.stage_id not in grant.stage_ids
+        if (grant.project != self.state.project or not grant.contains_stage(self.state.stage_id)
                 or grant.workspace != self._allowance_workspace()
                 or digest(self.authority.get(grant.authority_ref, '')) != grant.authority_sha256):
             raise WorkflowError('allowance history source Grant/authority identity mismatch')
@@ -1437,10 +1462,13 @@ class WorkflowEngine:
             raise WorkflowError("NO_DEV_CHANGE lacks a live Host verifier")
         self.executor.verify_no_dev_change(evidence, binding)
 
-    def _checkpoint_records(self, state: WorkflowState) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _unclosed_tasks(self, state):
         history = task_closure_history(self.artifacts, state.used_task_ids, state.artifact_refs,
                                        state.task_checkpoint_refs, state.task_relationships)
-        if {task for task, row in history.items() if row['closure_required']} != set(state.task_checkpoint_refs):
+        return [task for task, row in history.items() if row['closure_required'] and task not in state.task_checkpoint_refs]
+
+    def _checkpoint_records(self, state: WorkflowState) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self._unclosed_tasks(state):
             raise WorkflowError('closure-required Task lacks a checkpoint; explicit supersession may be required')
         commits, no_commits = {}, {}
         for task, ref in state.task_checkpoint_refs.items():
@@ -1822,6 +1850,13 @@ class WorkflowEngine:
     def _check_handoff(self, node, result, state, context_ref=None):
         validate(result, result_schema(node, state.as_dict()))
         original_result = result
+        if node == Node.OWNER_SUMMARY and result['action'] == Action.SUMMARY_READY and self.grant().open_ended:
+            completion = result['completion']
+            if completion is None or (completion == 'GOAL_MET'
+                    and any(issue['status'] == 'OPEN' for issue in state.stage_issues.values())):
+                raise OutputProblem('Open Phase closeout requires a stated overall goal status consistent '
+                                    'with the current issue ledger.',
+                                    json.dumps(original_result, ensure_ascii=False), context_ref)
         if node == Node.TASK_SELECTION and result['action'] == Action.TASK_INTENT_READY:
             verification = getattr(self, 'caller_verification', None)
             if verification is not None and result['intent'] and not verification.selection_input_matches(result['intent']):
@@ -1829,6 +1864,13 @@ class WorkflowEngine:
                     'Caller root Intent requires exactly the ordered scope paths and required originals in '
                     'HOST_CALLER_ROOT_TASK. Put research instructions, risks and limits in prose fields.',
                     json.dumps(original_result, ensure_ascii=False), context_ref)
+        if (node == Node.STAGE_ISSUE_TRIAGE and any(
+                row['disposition'] == 'PROMOTE_TO_MAJOR_PHASE' for row in result['triage'])):
+            key = 'MAJOR_PHASE_ISSUE_LEDGER'
+            if key not in self.artifacts.target_digests or len(self.artifacts.authorities.get(key, ())) != 1:
+                raise OutputProblem('Host has no bound Major Phase issue promotion target. '
+                                    'Choose another truthful disposition.',
+                                    json.dumps(original_result, ensure_ascii=False), context_ref)
         if (node == Node.STAGE_ISSUE_TRIAGE and result['action'] == Action.TRIAGE_READY
                 and not result['artifacts'] and not result['triage'] and not result['issues']
                 and not state.stage_issues and not state.issue_triage
@@ -2062,7 +2104,8 @@ class WorkflowEngine:
             for ref in completion['checkpoint_refs']:
                 self.artifacts.read(ref)
             state.scope_completion = completion
-        elif result['completion'] is not None:
+        elif result['completion'] is not None and not (
+                node == Node.OWNER_SUMMARY and action == Action.SUMMARY_READY and self.grant().open_ended):
             raise WorkflowError("completion evidence without legitimate scope exhaustion")
         if node == Node.STAGE_PLAN_DECISION and action == Action.PLAN_ACCEPTED:
             if not result['owner_summary'] or not state.stage_plan_ref:
@@ -2216,6 +2259,11 @@ class WorkflowEngine:
             # but allow a distinct later failure to be identified by the responsible role.
             state.active_blocker_id = None
         if action == Action.MACHINE_CLOSE_READY:
+            if unclosed := self._unclosed_tasks(state):
+                next_node = self._host_escalation(state, node, 'INTERNAL_FINDING',
+                    'Resolve remaining Task closure obligations using verified evidence: ' + ', '.join(unclosed))
+                self._route_escalation['requested_treatment'] = 'FOLLOWUP_DECOMPOSITION'
+                return next_node
             state.machine_close_ready = True
         if action == Action.SYNC_READY:
             sync = result["sync"]

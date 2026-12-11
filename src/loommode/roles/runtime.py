@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
+from time import sleep
 from typing import Any
 from loommode.codex.adapter import ThinCodexAdapter
 from loommode.codex.context import ContextPurpose, FreshnessState
@@ -27,6 +28,23 @@ def run_handoff(adapter, *, node, state, receipt_observer=None, **kwargs):
         return parse_result(raw, node, state)
     turn = adapter.run_turn(**kwargs, result_validator=read)
     from loommode.workflow.failure_evidence import safe_observation
+    retry = None
+    details = (turn.error.details or {}) if turn.error else {}
+    provider = details.get('turn_error')
+    category = provider.get('codexErrorInfo') if isinstance(provider, dict) else None
+    first = safe_observation(getattr(adapter, 'last_safe_observation', None))
+    if (node == Node.OWNER_SUMMARY and kwargs.get('tool_profile') == ToolProfile.READ_ONLY_REVIEW
+            and not turn.success and turn.error and turn.error.category.value == 'TURN_FAILED'
+            and details.get('status') == 'failed' and category in ('serverOverloaded', 'server_overloaded')
+            and first['thread_correlated'] and first['turn_correlated'] and first['terminal_status'] == 'failed'
+            and turn.thread_id == kwargs['thread_id'] and turn.turn_id and not turn.tool_audit):
+        # The original read-only turn reached a correlated failed terminal. The
+        # Caller charges any second invocation separately under the same route.
+        retry = {'condition': 'serverOverloaded', 'first_turn_id': turn.turn_id,
+                 'first_terminal': first}
+        sleep(10)
+        captured.clear()
+        turn = adapter.run_turn(**kwargs, result_validator=read)
     metadata = turn.as_dict()
     observation=safe_observation(getattr(adapter,'last_safe_observation',None))
     if receipt_observer:
@@ -44,6 +62,8 @@ def run_handoff(adapter, *, node, state, receipt_observer=None, **kwargs):
     facts = {'model': kwargs['model'], 'reasoning_effort': kwargs['reasoning_effort'],
              'turn_id': turn.turn_id, 'elapsed_ms': turn.elapsed_ms, 'safe_observation': observation,
              'raw_output': captured[-1] if captured else None}
+    if retry is not None:
+        facts['host_read_only_retry'] = retry
     if node in {Node.TASK_SELECTION, Node.DECISION_MEDIATION}:
         read_tools = {'loommode_list_files', 'loommode_read_file'} | RESEARCH_TOOLS
         facts['selection_read_only_verified'] = (

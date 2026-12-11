@@ -7,19 +7,19 @@
 在你有权使用的普通本地目录克隆仓库，从仓库根目录运行。离线构建需要预先具备 pip、setuptools（至少 68）和 wheel。复现实测结果使用 Python 3.13.5、pip 25.1、setuptools 72.1.0、wheel 0.45.1。若 `$workRoot` 已存在，先改用新的目录名。
 
 ```powershell
-git clone -c core.autocrlf=false --branch v1.0.1-rc.2 https://github.com/zluer7/LoomMode-Math.git
+git clone -c core.autocrlf=false --branch v1.0.1 https://github.com/zluer7/LoomMode-Math.git
 Set-Location LoomMode-Math
 python --version
 git --version
 python -m pip show setuptools wheel
 
-$workRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-first-use'
+$workRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.0.1'
 $candidateRoot = Join-Path $workRoot 'candidate'
 $evidenceRoot = Join-Path $workRoot 'verification'
 python -B tools/agent_test_package.py --source . `
   --specification config/agent_test_package.json --target $candidateRoot `
   --evidence (Join-Path $workRoot 'build-evidence') `
-  --archive (Join-Path $workRoot 'LoomMode-Math-1.0.1-rc.2.zip') `
+  --archive (Join-Path $workRoot 'LoomMode-Math-1.0.1.zip') `
   --source-date-epoch 1796917138
 ```
 
@@ -27,14 +27,18 @@ python -B tools/agent_test_package.py --source . `
 
 ## 方式二：下载发行包
 
-在 [GitHub Release](https://github.com/zluer7/LoomMode-Math/releases/tag/v1.0.1-rc.2) 的 Assets 下载产品 ZIP、同名 `.zip.sha256` 和交付清单。在下载目录执行 `Get-FileHash -Algorithm SHA256 -LiteralPath <已下载的文件>`，逐个与同一 Release 的校验值比对。校验一致后再解压或安装。
+在 [GitHub Release](https://github.com/zluer7/LoomMode-Math/releases/tag/v1.0.1) 的 Assets 下载产品 ZIP、同名 `.zip.sha256` 和交付清单。在下载目录执行 `Get-FileHash -Algorithm SHA256 -LiteralPath <已下载的文件>`，逐个与同一 Release 的校验值比对。校验一致后再解压或安装。
 
-- `LoomMode-Math-1.0.1-rc.2.zip` 是完整工作包，包含 wheel、工具、配置、角色和定向测试。选用 Release Assets 中的这个 ZIP。GitHub 自动生成的 `Source code (zip)` 走源码路线。
-- `loommode-2.0.0-py3-none-any.whl` 是 Python 包，与 ZIP 内的 wheel 字节相同。已有完整 ZIP 时无需再下载。只有 wheel 时，可以验证安装及导入，受管任务仍需要完整工作包提供的工具和配置。
+- `LoomMode-Math-1.0.1.zip` 是完整工作包，包含 wheel、工具、配置、角色和定向测试。选用 Release Assets 中的这个 ZIP。GitHub 自动生成的 `Source code (zip)` 走源码路线。
+- `loommode-2.0.0-py3-none-any.whl` 位于完整工作包内。受管任务使用随包工具和配置。
 
 将 ZIP 解压到新目录，把 `$candidateRoot` 指向含 `MANIFEST.json` 的解压根，并为 `$evidenceRoot` 选择一个独立的新目录。ZIP 内部分文件保留构建时的候选状态和交接措辞。本流程使用 Release 校验文件与包内 `MANIFEST.json`、`SHA256SUMS`，无需历史交接件 `HANDOFF.json`。普通数学委托见 [用户指南](User_Guide_zh.md)。
 
 包内 `MANIFEST.json` 的 `release=false` 表示构建时生成的是待发布的冻结产物，GitHub 发布状态以 Release 页面为准。`runtime_acceptance=false` 表示该构建清单未记录真实项目运行验收，安装和只读预检可以照常进行。保留这些字段原值，才能继续校验原始 ZIP 和清单。
+
+## 从旧版升级
+
+保留旧安装、旧绑定及正在运行的 Host。在新目录创建独立 venv，安装本发行 ZIP 中的 wheel。新委托用新安装生成绑定。已有研究按合法检查点、当前有效授权与原累计记录接续。开放 Phase 的跨 Host 恢复需要适用的可信交接。 [启动与接续](LoomMode_Math_Phase1_Startup.md)
 
 ## 离线安装与核验
 

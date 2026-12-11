@@ -15,7 +15,7 @@ from .state_view import StateProjection, saved_state_provider
 
 
 def _process_store(root: Path, project: str, stage_id: str, tuple_parts: tuple[str, str, str],
-                   *, namespace_guard=None) -> ArtifactStore:
+                   *, namespace_guard=None, maintenance_targets=None, maintenance_authorities=None) -> ArtifactStore:
     parts = tuple(identity(part) for part in tuple_parts)
     if namespace_guard is not None:
         namespace_guard(root)
@@ -45,7 +45,7 @@ def _process_store(root: Path, project: str, stage_id: str, tuple_parts: tuple[s
                 return
             super().assert_task_reference(reference, kind, task_id)
 
-    return ProcessStore(root, project, stage_id)
+    return ProcessStore(root, project, stage_id, maintenance_targets, maintenance_authorities)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -135,7 +135,7 @@ def _binary(reference):
     return path
 
 
-def inspect_config(path, *, expected_sha256, restart=False, _successor=False):
+def inspect_config(path, *, expected_sha256, restart=False, _successor=False, _live_successor=False):
     """Read only, with explicit pins; no writes, factory import or subprocess."""
     _, raw = _pinned({'path': str(path), 'sha256': expected_sha256})
     value = json.loads(raw, object_pairs_hook=unique_json_object)
@@ -177,7 +177,7 @@ def inspect_config(path, *, expected_sha256, restart=False, _successor=False):
     if restart:
         if not store.path.is_file() or not registry_path.is_file() or registry_temp.exists():
             raise WorkflowError('restart requires the original intact State and Registry')
-    elif store.path.exists() or registry_path.exists() or registry_temp.exists():
+    elif store.path.exists() or (registry_path.exists() and not _live_successor) or registry_temp.exists():
         raise WorkflowError('first-use bootstrap refuses existing State or Registry; directed upgrade/recovery required')
     # Reject occupied tuple buckets without opening any old documents.
     for bucket in ('Process/Constraints', 'Process/Working', 'Process/Reports', 'Stage-Records', 'Issue-Ledger'):
@@ -309,6 +309,12 @@ def _inspect_phase(root):
             raise WorkflowError('successor differs from the approved phase workspace, Client, grants or ordered Stage')
         stages.append((successor, row['request']))
 
+    records = root['roots']['records_root']
+    ledger = records / 'Issue-Ledger' / root['parts'][0] / root['parts'][1] / 'Major-Phase.json'
+    _output_path(records, ledger)
+    if ledger.exists():
+        raise WorkflowError('first-use Phase bootstrap refuses an existing Major Phase ledger')
+
     def envelope(facts, request):
         verifier = facts['caller_verification']
         if verifier is None or len(facts['task_policies']) != 1:
@@ -324,6 +330,10 @@ def _inspect_phase(root):
     original = envelope(*stages[0])
     if any(envelope(*row) != original for row in stages[1:]):
         raise WorkflowError('phase Stages must share their original Owner source and any explicit limits')
+    if grant.open_ended:
+        config = stages[-1][0]['value']
+        if config.get('followup_verification_checkpoint') or config.get('checkpoint_restart'):
+            raise WorkflowError('open continuation needs a reusable normal Stage policy')
     windows = None
     if 'review_policy_ref' in phase:
         ref = phase['review_policy_ref']
@@ -778,12 +788,29 @@ def _assemble_engine(facts, artifacts, state, adapter, *, scope_ref=None, soft_w
     return engine
 
 
-def _bootstrap_artifacts(facts):
+def _bootstrap_artifacts(facts, phase_grant=None, *, initialize_ledger=False):
     from .cli import _process_store
 
     value, records = facts['value'], facts['roots']['records_root']
-    return _process_store(records, value['project'], value['stage_id'], facts['parts'],
-                          namespace_guard=lambda path: _output_path(records, path))
+    guard = lambda path: _output_path(records, path)
+    if phase_grant is None:
+        return _process_store(records, value['project'], value['stage_id'], facts['parts'],
+                              namespace_guard=guard)
+
+    key = 'MAJOR_PHASE_ISSUE_LEDGER'
+    cycle, group, _ = facts['parts']
+    ledger = records / 'Issue-Ledger' / cycle / group / 'Major-Phase.json'
+    guard(ledger)
+    store = _process_store(records, value['project'], value['stage_id'], facts['parts'],
+                           namespace_guard=guard, maintenance_targets={key: ledger},
+                           maintenance_authorities={key: {phase_grant.authority_ref}})
+    if initialize_ledger:
+        seed = json.dumps({'major_phase': phase_grant.major_phase, 'issues': {}}).encode('utf-8')
+        reference = store._publish(ledger, seed, immutable=True)
+        store.target_digests[key] = reference.rsplit('#sha256=', 1)[1]
+    elif key not in store.target_digests:
+        raise WorkflowError('successor lacks the initialized Major Phase ledger')
+    return store
 
 
 def create_host(path, *, expected_sha256, canonical_context, phase_caller_factory=None):
@@ -812,7 +839,9 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
         raise WorkflowError('factory configuration and canonical Authority binding disagree')
     adapter = engine = None
     try:
-        artifacts = _bootstrap_artifacts(facts)
+        if phase:
+            canonical_context._verify_lease()
+        artifacts = _bootstrap_artifacts(facts, phase[0] if phase else None, initialize_ledger=bool(phase))
         restart = CheckpointRestart(facts, artifacts, binding, expected_sha256) if value.get('checkpoint_restart') else None
         state = WorkflowState(value['project'], value['stage_id'])
         run_id = closed_receipt = None
@@ -851,10 +880,18 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
             grant, stages, windows = phase
             for successor, _ in stages[1:]:
                 successor_state = WorkflowState(value['project'], successor['value']['stage_id'])
-                candidate = _assemble_engine(successor, _bootstrap_artifacts(successor), successor_state,
+                candidate = _assemble_engine(successor, _bootstrap_artifacts(successor, grant), successor_state,
                                              adapter, scope_ref=phase_ref, soft_window_policy=windows)
                 host.register_stage_candidate(candidate)
             host.bind_phase_caller(phase_caller_factory(host, grant, stages))
+            if grant.open_ended:
+                def next_candidate(stage_id):
+                    successor = host._phase_caller.prepare_next_stage(stage_id)
+                    stage_state = WorkflowState(value['project'], stage_id)
+                    return _assemble_engine(successor, _bootstrap_artifacts(successor, grant),
+                                            stage_state, adapter, scope_ref=phase_ref, soft_window_policy=windows)
+
+                host._open_phase_candidate = next_candidate
         if closed_receipt is not None:
             host._checkpoint_restart_inputs = closed_receipt['caller']
             host._checkpoint_origin = {'run_id': source[0], 'sha256': source[1],

@@ -33,6 +33,20 @@ from .protocol import (
 )
 
 
+_USAGE_METHOD = "account/rateLimits/read"
+
+
+def read_account_usage(client):
+    """Repeat only a correlated negative response to the read-only usage query."""
+    params = {"supportsLunaReserve": False, "excludeResetCreditDetails": True}
+    try:
+        return client.request(_USAGE_METHOD, params, timeout=60)
+    except LoomModeError as error:
+        if not error.record.retryable or (error.record.details or {}).get("method") != _USAGE_METHOD:
+            raise
+    return client.request(_USAGE_METHOD, params, timeout=60)
+
+
 DynamicToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
@@ -586,6 +600,7 @@ class AppServerClient:
                         raise LoomModeError(
                             category,
                             f"RPC {method} failed",
+                            retryable=method == _USAGE_METHOD and category == ErrorCategory.TRANSPORT_ERROR,
                             details={"method": method, "code": error.get("code")},
                         )
                     result = message.get("result")

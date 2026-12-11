@@ -121,6 +121,9 @@ def result_schema(node: Node, state: dict[str, Any] | None = None) -> dict[str, 
             actions.remove('SCOPE_COMPLETE')
         if scope in {'TASK', 'SERIES'}:
             actions.remove('STAGE_READY')
+    completion_schema = nullable(COMPLETION_SCHEMA) if 'SCOPE_COMPLETE' in actions else {"type": "null"}
+    if node == Node.OWNER_SUMMARY and ((state or {}).get('active_grant') or {}).get('open_ended'):
+        completion_schema = nullable(enum(['CONTINUE', 'GOAL_MET']))
     return obj({
         "action": enum(actions), "explanation": text(), "handoff": nullable(text()),
         "intent": (nullable(INTENT_SCHEMA) if node in {Node.TASK_SELECTION, Node.STAGE_SETTLEMENT,
@@ -143,7 +146,7 @@ def result_schema(node: Node, state: dict[str, Any] | None = None) -> dict[str, 
         "issues": array(ISSUE_UPDATE_SCHEMA),
         "triage": array(TRIAGE_SCHEMA) if node == Node.STAGE_ISSUE_TRIAGE else {"type": "array", "items": TRIAGE_SCHEMA, "maxItems": 0},
         "knowledge": nullable(KNOWLEDGE_SCHEMA) if node == Node.STAGE_KNOWLEDGE else {"type": "null"},
-        "completion": nullable(COMPLETION_SCHEMA) if 'SCOPE_COMPLETE' in actions else {"type": "null"},
+        "completion": completion_schema,
         'stage_plan': nullable(STAGE_PLAN_SCHEMA) if node == Node.STAGE_PLANNING else {'type': 'null'},
         'escalation': nullable(escalation_schema(node)),
         'mediation': nullable(MEDIATION_SCHEMA) if node == Node.DECISION_MEDIATION else {'type': 'null'},

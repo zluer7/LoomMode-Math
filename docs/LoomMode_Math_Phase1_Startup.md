@@ -60,7 +60,9 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 
 Owner 明确要求阶段审阅窗口时，同一 Phase 可在 `review_policy_ref` 引用适用于全部 Stage 的同一初始授权材料。原件包含 `origin: OWNER_PHASE_SOFT_WINDOWS`、`scope_grant_ref`、`scope_grant_sha256`、正整数 `review_seconds` 和 `acceptance_seconds`。Host 比对该原件和当前父 Grant，以实际等待时长发布通知及回执。缺少这个输入时，普通计划批准和正式阶段收束直接接续。明确反对和其他硬门禁各自按原流程处理。
 
-此配置支持同一 Host 的正常 Stage 转交。`checkpoint_restart` 继续由单 Stage 入口承担。实际跨 Stage 重启和启用新审阅时长的受管运行仍需各自的实机验证。
+此配置支持同一 Host 的正常 Stage 转交。Phase 装配在原 Writer 下创建一个共享问题台账，并用实际父 Grant 绑定维护权限。只读配置检查不创建台账。Decision 接收 Host 报告的分流能力，后继 Stage 通过原分流回执核验台账版本。
+
+Owner 明确委托开放目标时，可在 `MAJOR_PHASE` 原授权中填写 `"open_ended": true`。初始 Stage 槽按连续顺序登记。最后一个预绑定 Stage 的普通任务文件范围、固定测试和检索许可同时作为可复用的后继模板。每次收尾由 Decision 依据实际成果给出 `CONTINUE` 或 `GOAL_MET`。初始槽用完而目标仍开放时，Host 在同一 Writer、Client、原授权和会计链上装配下一顺序 Stage，并提供上一 Stage 的正式结算、报告与检查点。由 Promoter 在新 Stage 内组织任务。显式有限范围保持其声明的 Stage 边界。`checkpoint_restart` 继续由单 Stage 入口承担。实际跨 Stage 重启和启用新审阅时长的受管运行仍需各自的实机验证。
 
 ## 正常任务接续内部 Decision 指令
 

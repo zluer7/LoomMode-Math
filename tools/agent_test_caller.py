@@ -14,7 +14,8 @@ import time
 from threading import RLock
 from uuid import uuid4
 
-from loommode.host.bootstrap import _output_path, _pinned
+from loommode.codex.app_server import read_account_usage
+from loommode.host.bootstrap import _output_path, _pinned, inspect_config
 from loommode.workflow.errors import WorkflowError
 
 
@@ -25,7 +26,8 @@ def digest(value):
 def publish(path, value):
     path = Path(path)
     _output_path(path.parent, path)
-    raw = (json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
+    raw = value.encode('utf-8') if isinstance(value, str) else (
+        json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
     with path.open('xb') as stream:
         stream.write(raw)
         stream.flush()
@@ -96,7 +98,7 @@ class OneTaskCaller:
         relay = self.host.engine.caller_relay_verification
         return {**self._checkpoint_rows(), 'relay': relay.checkpoint_snapshot(check_live=check_live) if relay else None}
 
-    def check(self):
+    def check(self, *, closed_stage=False):
         engine = self.host.engine
         if (engine.state.project != self.identity['project']
                 or engine.state.stage_id != self.identity['stage_id']):
@@ -113,7 +115,7 @@ class OneTaskCaller:
         if self.monotonic_deadline is not None and time.monotonic() >= self.monotonic_deadline:
             raise WorkflowError('caller explicit authorization expired')
         engine.grant()
-        if self.host.stop_requested or engine.state.stage_closed:
+        if self.host.stop_requested or (engine.state.stage_closed and not closed_stage):
             raise WorkflowError('caller cannot dispatch after an actual stop/Stage close')
         lease = getattr(engine, '_workspace_writer_lease', None)
         if lease is None or not lease.held or lease.owner is not engine:
@@ -259,8 +261,7 @@ class OneTaskCaller:
                         and (record.activity_metadata or {}).get('purpose') != 'REPORT_CORRECTION'):
                     raise WorkflowError('native implementation has no original sealed reservation')
                 identity = uuid4().hex
-            quota = client.request('account/rateLimits/read',
-                {'supportsLunaReserve': False, 'excludeResetCreditDetails': True}, timeout=60)
+            quota = read_account_usage(client)
             if (adapter.client is not client or not isinstance(quota, dict)
                     or quota.get('ordinaryUsageAllowed') is not True):
                 raise WorkflowError('caller current same-client ordinary usage unavailable')
@@ -288,6 +289,7 @@ class PhaseCaller(OneTaskCaller):
         self.stages = {facts['value']['stage_id']: (facts['value'], facts['caller_verification'], request)
                        for facts, request in stages}
         first = self.stages[grant.stage_ids[0]]
+        self.template = stages[-1] if grant.open_ended else None
         identity = {'origin': 'PHASE_CALLER_ACCOUNTING', 'grant': grant.as_dict(),
                     'stages': {stage: {'request_pin': pin,
                                        'resource_pin': config['authorities'][verifier._input['resource_ref']]}
@@ -302,13 +304,69 @@ class PhaseCaller(OneTaskCaller):
             raise WorkflowError('phase Caller lost the same original broader grant')
         return resource
 
+    def prepare_next_stage(self, stage):
+        from loommode.workflow.governance import stage_tuple
+
+        with self.lock:
+            engine = self.host.engine
+            lease = engine._workspace_writer_lease
+            if (self.template is None or not lease.held or lease.owner is not engine
+                    or not engine.state.stage_closed or self.host.stop_requested
+                    or self.grant.next_stage(engine.state.stage_id) != stage
+                    or engine.grant() != self.grant or stage in self.stages):
+                raise WorkflowError('open continuation requires one fresh Stage under the original Writer')
+            super().check(closed_stage=True)
+            accounting = self._checkpoint_rows()
+            template, template_request = self.template
+            original = template['value']
+            verifier = template['caller_verification']
+            resource, preparation = verifier._check(template['authorities'])
+            previous = original['stage_id']
+            old_task = verifier._input['task_id']
+            task = stage + old_task[len(previous):]
+            cycle, group, slot = stage_tuple(stage)
+            config = copy.deepcopy(original)
+            config.update(stage_id=stage, records_tuple=[cycle, group, slot],
+                          task_policies={task: config['task_policies'][old_task]})
+            for policy in config['task_policies'].values():
+                if 'commit_messages' in policy:
+                    policy['commit_messages'] = [message.replace(f'[{old_task}]', f'[{task}]', 1)
+                                                 for message in policy['commit_messages']]
+            directory = Path(self.config['runtime_root']) / 'forward-inputs' / slot
+            _output_path(Path(self.config['runtime_root']), directory)
+            directory.mkdir(parents=True)
+            request = publish(directory / 'request.json', {
+                'origin': 'HOST_OPEN_PHASE_STAGE_REQUEST', 'stage_id': stage, 'task_id': task,
+                'predecessor_stage': engine.state.stage_id, 'predecessor_closeout_ref': engine.state.stage_closeout_ref,
+                'template_request': template_request, 'grant': self.grant.as_dict(), 'accounting': accounting,
+            })
+            pins = config['authorities']
+            ref = config['stage_authorization_ref']
+            pins[ref] = publish(directory / 'authority.md', template['authorities'][ref].replace(previous, stage))
+            res_ref = verifier._input['resource_ref']
+            prep_ref = verifier._input['preparation_ref']
+            pins[res_ref] = publish(directory / 'resource.json', {**resource, 'stage_id': stage, 'task_id': task})
+            pins[prep_ref] = publish(directory / 'preparation.json', {
+                **preparation, 'stage_id': stage, 'task_id': task,
+                'pins': {**preparation['pins'], 'setup-request': request, 'stage-template-request': template_request},
+            })
+            pins[verifier._ref] = publish(directory / 'caller.json', {
+                **verifier._input, 'stage_id': stage, 'task_id': task,
+            })
+            if research_ref := config.get('public_math_research_ref'):
+                research = json.loads(template['authorities'][research_ref])
+                pins[research_ref] = publish(directory / 'research.json', {**research, 'stage_id': stage})
+            pin = publish(directory / 'bootstrap.json', config)
+            facts = inspect_config(pin['path'], expected_sha256=pin['sha256'], _successor=True, _live_successor=True)
+            self.stages[stage] = (facts['value'], facts['caller_verification'], request)
+            return facts
+
     def validate_successor(self, candidate):
         with self.lock:
             current = self.host.engine
-            position = self.grant.stage_ids.index(current.state.stage_id) + 1
             stage = candidate.state.stage_id
             if (self.host.stop_requested or not current.state.stage_closed or current.grant() != self.grant
-                    or position >= len(self.grant.stage_ids) or self.grant.stage_ids[position] != stage):
+                    or self.grant.next_stage(current.state.stage_id) != stage):
                 raise WorkflowError('phase Caller requires the original closed Stage and ordered successor')
             _, verifier, pin = self.stages[stage]
             if candidate.caller_verification is not verifier:

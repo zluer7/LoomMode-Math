@@ -144,7 +144,111 @@ def task_closure_history(artifacts, used_task_ids, artifact_refs, checkpoint_ref
             row.update(closure_required=unknown or not covered_inputs, successor_task_id=successors[0])
         else:
             row['closure_required'] = True
+    _resolve_bounded_followups(artifacts, rows, entries, artifact_refs)
     return rows
+
+
+def _resolve_bounded_followups(artifacts, rows, entries, refs):
+    """Connect a bounded, incomplete attempt to its verified successor checkpoint."""
+    outputs = {}
+    for ref in refs.get('HOST_REPORT_OUTPUT_BINDING', []):
+        binding = artifacts.read_json(ref)
+        if binding.get('origin') == 'HOST_REPORT_OUTPUT_BINDING':
+            outputs[binding['report_result_ref']] = binding['role_output_ref']
+    decisions = {}
+    for ref in refs.get('DECISION_MEDIATION_RESULT', []):
+        result = artifacts.read_json(ref)
+        decision = result.get('mediation') or {}
+        if result.get('action') == 'MEDIATION_READY' and decision.get('outcome') == 'FOLLOWUP_DECOMPOSITION':
+            decisions[decision['handoff_ref']] = ref
+    directions = {}
+    for ref in refs.get('DECISION_HANDOFF', []):
+        finding = artifacts.read_json(ref)
+        if (ref in decisions and finding.get('origin') == 'HOST_INTERNAL_ESCALATION'
+                and finding.get('origin_activity') == 'EXECUTOR_IMPLEMENT'
+                and finding.get('category') == 'INTERNAL_FINDING' and finding.get('permissions_expanded') is False):
+            directions[finding['original_result_ref']] = decisions[ref]
+
+    intents = {owner: value for kind, _, owner, _, value in entries if kind == 'TASK_INTENT'}
+    checkpoints = {task: row['checkpoint_ref'] for task, row in rows.items() if row['checkpoint_ref']}
+    # Task IDs arrive in selection order. Resolve the chain from its checkpoint
+    # back toward incomplete work, with each edge requiring its own Decision.
+    for child, child_row in reversed(rows.items()):
+        relation = child_row['relationship']
+        if child not in checkpoints or not relation or relation.get('kind') != 'FOLLOWUP':
+            continue
+        parent = relation['parent_task_id']
+        row = rows.get(parent)
+        if not row or row['acceptance_refs'] or not row['closure_required'] or len(row['failure_refs']) != 1:
+            continue
+        failed = row['failure_refs'][0]
+        output_ref = outputs.get(failed)
+        decision_ref = directions.get(failed)
+        if not output_ref or not decision_ref or relation['parent_ref'] not in row['evidence_refs']:
+            continue
+        if not {decision_ref, relation['parent_ref']} <= set(intents[child]['authority_refs']):
+            continue
+        artifacts.assert_task_reference(relation['parent_ref'], 'EXECUTION_REPORT', parent)
+        artifacts.assert_task_reference(output_ref, 'DECISION', parent)
+        output = artifacts.read_json(output_ref)
+        if ((output.get('origin'), output.get('activity'), output.get('task_id')) !=
+                ('HOST_ROLE_OUTPUT', 'EXECUTOR_IMPLEMENT', parent)
+                or output.get('result') != artifacts.read_json(failed)):
+            continue
+        touched = _bounded_execution_paths(output, row['intent_ref'])
+        if touched is None:
+            continue
+        checkpoint = checkpoints[child]
+        proof = artifacts.read_json(checkpoint)
+        receipt = proof.get('receipt') or {}
+        if (proof.get('origin') != 'HOST_COMMIT_RECEIPT' or receipt.get('final_status') != ''
+                or not touched <= set(receipt.get('staged_files', []))):
+            continue
+        row.update(closure_required=False, disposition='RESOLVED_BY_FOLLOWUP', successor_task_id=child)
+        row['evidence_refs'] += [decision_ref, output_ref, checkpoint]
+        checkpoints[parent] = checkpoint
+
+
+def _bounded_execution_paths(output, intent_ref):
+    invocation = output.get('invocation') or {}
+    evidence = invocation.get('host_execution_evidence') or {}
+    if evidence.get('origin') != 'HOST_EXECUTOR_EXECUTION_EVIDENCE':
+        return None
+    binding = evidence.get('binding') or {}
+    if binding.get('intent_ref') != intent_ref or binding.get('task_id') != output['task_id']:
+        return None
+    try:
+        policy = json.loads(evidence['policy_json'], object_pairs_hook=unique_json_object)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (policy.get('binding') != binding or policy.get('native_shell_available_for_implementation') is not False
+            or policy.get('executor_only_replace_file') is not True):
+        return None
+    receipt = evidence.get('adapter_receipt') or {}
+    if (receipt.get('success') is not True or receipt.get('terminal_status') != 'completed'
+            or not isinstance(receipt.get('tool_audit'), list)):
+        return None
+    fixed = invocation.get('host_native_fixed_tests') or {}
+    tests = fixed.get('tests', {})
+    readonly = {'list_files', 'read_file', 'read_arxiv', 'search_public_math', 'read_lean_source',
+                'git_status', 'git_diff'}
+    touched = set()
+    for call in receipt['tool_audit']:
+        action, target = call.get('operation'), call.get('target')
+        if call.get('result') != 'success' or call.get('workspace') != policy.get('workspace'):
+            return None
+        if action == 'replace_file' and target in policy.get('writable_paths', []) and target in binding.get('scope', []):
+            touched.add(target)
+        elif action == 'run_test':
+            result = tests.get(target, {}).get('result', {})
+            termination = result.get('termination') or {}
+            if (fixed.get('binding') != binding or result.get('passed') is not True
+                    or termination.get('unknown_side_effect') is not False
+                    or termination.get('tree_terminated_confirmed') is not True):
+                return None
+        elif action not in readonly:
+            return None
+    return touched
 
 
 def verify_saved_no_commit(artifacts: Any, evidence: dict[str, Any], *, project: str, stage_id: str,

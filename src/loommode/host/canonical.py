@@ -646,6 +646,11 @@ def open_canonical(binding: dict, *, attach_only=False, restart_source=None) -> 
 
 
 def main(argv=None):
+    # The public coordinator calls this entry directly. Use UTF-8 for JSON
+    # even when Windows starts Python with a legacy redirected code page.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description="Canonical Decision entry: foreground serve or same-live attach.")
     parser.add_argument("--binding", type=Path, required=True)
     parser.add_argument("--op", choices=("preflight", "serve", "status", "query", "close", "checkpoint-close",

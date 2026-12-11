@@ -13,6 +13,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
+from loommode.codex.app_server import read_account_usage
 from loommode.codex.context import ContextPurpose, FreshnessState, ResourceState
 from loommode.tools.runtime import ToolPhase, ToolProfile
 from loommode.workflow.errors import WorkflowError
@@ -167,8 +168,7 @@ class NativeExecutorAdmission:
         resource, _ = caller._check(self.host.engine.authority)
         request_id = uuid4().hex
         observed_client, observed_owner = adapter.client, adapter.owner_id
-        raw = observed_client.request('account/rateLimits/read',
-            {'supportsLunaReserve': False, 'excludeResetCreditDetails': True}, timeout=60)
+        raw = read_account_usage(observed_client)
         observed = datetime.now(timezone.utc).isoformat()
         observed_monotonic = time.monotonic()
         quota_pin = self._publish_private(request_id+'-usage.json', {
@@ -263,8 +263,7 @@ class NativeExecutorAdmission:
         if (adapter.client is not ticket['client'] or adapter.owner_id != request['binding']['adapter_owner_id']
                 or adapter.runtime_metadata().get('auth_mode') != 'chatgpt'):
             raise WorkflowError('native dispatch no longer uses the observed original Client')
-        current = ticket['client'].request('account/rateLimits/read',
-            {'supportsLunaReserve': False, 'excludeResetCreditDetails': True}, timeout=60)
+        current = read_account_usage(ticket['client'])
         self._publish_private(request_id+'-dispatch-usage.json', {
             'origin': 'ACTUAL_SAME_CLIENT_DISPATCH_RECHECK', 'context_ref': ticket['context_ref'],
             'adapter_owner_id': request['binding']['adapter_owner_id'], 'captured_utc': datetime.now(timezone.utc).isoformat(),
