@@ -874,13 +874,7 @@ class ThinCodexAdapter:
                     "Codex turn did not complete successfully",
                     details={"status": terminal.status, "turn_error": terminal.error},
                 )
-            if runtime.has_fatal_failure_since(audit_index):
-                category = next(
-                    ErrorCategory(item.error_category)
-                    for item in audit
-                    if item.error_category is not None
-                )
-                raise LoomModeError(category, "a bounded host tool call failed")
+            runtime.assert_effects_confirmed()
             self.last_safe_observation['stage']='parser_schema'
             try:
                 structured = result_validator(terminal.final_text) if result_validator else parse_result(terminal.final_text)

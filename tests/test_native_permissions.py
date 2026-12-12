@@ -1,5 +1,6 @@
 """Native mode configuration and Host commit regression; not sandbox proof."""
 import sys
+from hashlib import sha256
 import json
 import tempfile
 import unittest
@@ -120,6 +121,84 @@ class NativePermissionsTests(unittest.TestCase):
         at_turn = next(call.args[1] for call in rpc.call_args_list if call.args[0] == 'turn/start')
         self.assertEqual(at_turn['sandboxPolicy']['type'], 'readOnly')
         self.assertEqual(at_turn['environments'], [])
+
+    def test_preflight_errors_allow_correlated_completion_and_large_file_edits(self):
+        self.adapter.config = replace(self.adapter.config, bounded_host_file_edits=True)
+        handle, _ = self.start(ContextPurpose.DEVELOPMENT, ToolProfile.BOUNDED_DEVELOPMENT)
+        self.adapter.configure_task(handle.thread_id, policy(self.repo))
+        path = self.repo / 'calc.py'
+        raw = b'a' * 120_211 + b'\r\nUNIQUE END!'
+        path.write_bytes(raw)
+        corrected = b'a' * 120_211 + b'\r\n' + b'X' * 10_390
+        original = self.client.run_turn
+
+        def call(tool, call_id, **params):
+            return self.adapter._handle_dynamic_tool({'threadId': handle.thread_id, 'tool': tool,
+                                                      'callId': call_id, 'arguments': params})
+
+        def exercise(**kwargs):
+            bad_input = call('loommode_replace_file', 'k1', path='calc.py', replacement='X')
+            self.assertEqual(bad_input['output']['effects'], 'NOT_APPLIED')
+            self.assertIn('expected', bad_input['output']['error']['message'])
+            wrong_anchor = call('loommode_replace_file', 'anchor', path='calc.py',
+                                expected='missing', replacement='X')
+            self.assertEqual(wrong_anchor['output']['effects'], 'NOT_APPLIED')
+            denied = call('loommode_replace_file', 'scope', path='test_calc.py',
+                          expected='foo', replacement='bar')
+            self.assertEqual(denied['output']['effects'], 'NOT_APPLIED')
+            oversized = call('loommode_replace_file', 'limit', path='calc.py',
+                             expected='UNIQUE END!', replacement='X' * 128_001)
+            self.assertEqual(oversized['output']['effects'], 'NOT_APPLIED')
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertTrue(call('loommode_replace_file', 'corrected', path='calc.py',
+                                 expected='UNIQUE END!', replacement='X' * 10_390)['success'])
+            first = call('loommode_read_file', 'first', path='calc.py')['output']
+            second = call('loommode_read_file', 'second', path='calc.py', offset=first['next_offset'])['output']
+            self.assertEqual(first['text'].encode() + second['text'].encode(), corrected)
+            self.assertIsNone(second['next_offset'])
+            return original(**kwargs)
+
+        with patch.object(self.client, 'run_turn', side_effect=exercise):
+            turn = self.adapter.run_turn(thread_id=handle.thread_id, prompt='NORMAL',
+                                         tool_profile=ToolProfile.BOUNDED_DEVELOPMENT)
+        self.assertTrue(turn.success)
+        self.assertEqual([a.call_id for a in turn.tool_audit],
+                         ['k1', 'anchor', 'scope', 'limit', 'corrected', 'first', 'second'])
+        self.assertEqual(turn.tool_audit[4].evidence['after_sha256'],
+                         sha256(corrected).hexdigest())
+
+    def test_effectful_failure_blocks_replay_but_allows_readback(self):
+        self.adapter.config = replace(self.adapter.config, bounded_host_file_edits=True)
+        handle, _ = self.start(ContextPurpose.DEVELOPMENT, ToolProfile.BOUNDED_DEVELOPMENT)
+        self.adapter.configure_task(handle.thread_id, policy(self.repo))
+        original = self.client.run_turn
+        path = self.repo / 'calc.py'
+        write = path.write_bytes
+
+        def partial(target, raw):
+            self.assertEqual(target, path)
+            write(raw[:9])
+            raise OSError('isolated write interruption')
+
+        def exercise(**kwargs):
+            edit = {'threadId': handle.thread_id, 'tool': 'loommode_replace_file',
+                    'arguments': {'path': 'calc.py', 'expected': 'return left - right', 'replacement': 'return 0'}}
+            with patch.object(Path, 'write_bytes', autospec=True, side_effect=partial):
+                failed = self.adapter._handle_dynamic_tool(edit)
+                self.assertEqual(failed['output']['effects'], 'UNCONFIRMED')
+            self.assertEqual(self.adapter._handle_dynamic_tool(edit)['output']['effects'], 'NOT_APPLIED')
+            read = self.adapter._handle_dynamic_tool({'threadId': handle.thread_id, 'tool': 'loommode_read_file',
+                                                       'arguments': {'path': 'calc.py'}})
+            self.assertTrue(read['success'])
+            self.assertEqual(len(read['output']['text']), 9)
+            return original(**kwargs)
+
+        with patch.object(self.client, 'run_turn', side_effect=exercise):
+            turn = self.adapter.run_turn(thread_id=handle.thread_id, prompt='NORMAL',
+                                         tool_profile=ToolProfile.BOUNDED_DEVELOPMENT)
+        self.assertFalse(turn.success)
+        self.assertEqual(turn.tool_audit[0].effects, 'UNCONFIRMED')
+        self.assertIn('unconfirmed effects', turn.error.message)
 
     def supply(self):
         binding = {'project': 'FX', 'stage_id': 'FX-A1', 'task_id': 'FX-A1-A0',

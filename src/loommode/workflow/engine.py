@@ -1850,6 +1850,10 @@ class WorkflowEngine:
     def _check_handoff(self, node, result, state, context_ref=None):
         validate(result, result_schema(node, state.as_dict()))
         original_result = result
+        if node == Node.DECISION_MEDIATION and not self._mediation_reply_matches(state, result):
+            raise OutputProblem('Use the exact active mediation.handoff_ref and put the disposition inside mediation. '
+                                'Do not add a second escalation, Intent, model override, changed basis or sync.',
+                                json.dumps(result, ensure_ascii=False), context_ref)
         if node == Node.OWNER_SUMMARY and result['action'] == Action.SUMMARY_READY and self.grant().open_ended:
             completion = result['completion']
             if completion is None or (completion == 'GOAL_MET'
@@ -1936,13 +1940,18 @@ class WorkflowEngine:
         value = self.artifacts.read_json(refs[-1])
         return (value['activity'], value['task_id'], value['handoff_ref']) == (node.value, state.task_id, state.decision_handoff_ref)
 
+    @staticmethod
+    def _mediation_reply_matches(state, result):
+        judgment = result['mediation']
+        return (bool(judgment) and judgment['handoff_ref'] == state.decision_handoff_ref
+                and not any(result[key] for key in ('escalation', 'intent', 'model_override', 'new_basis',
+                                                     'repair_from_review', 'sync')))
+
     def _mediate(self, state, result):
+        if not self._mediation_reply_matches(state, result):
+            raise WorkflowError('Decision mediation requires matching finding and no authority expansion')
         finding = self.artifacts.read_json(state.decision_handoff_ref)
         judgment = result['mediation']
-        if (not judgment or judgment['handoff_ref'] != state.decision_handoff_ref
-                or result['escalation'] or result['intent'] or result['model_override'] or result['new_basis']
-                or result['repair_from_review'] or result['sync']):
-            raise WorkflowError('Decision mediation requires matching finding and no authority expansion')
         outcome = judgment['outcome']
         if finding.get('owner_event') == 'REQUEST_SAME_TASK_REPAIR':
             if outcome not in {'SAME_TASK_REPAIR', 'HARD_GATE', 'SAFE_STOP', 'OWNER_ATTENTION'}:

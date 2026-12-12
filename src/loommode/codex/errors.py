@@ -52,6 +52,10 @@ class LoomModeError(Exception):
         self.record = ErrorRecord(category, message, retryable, details)
 
 
+class ToolPreflightError(LoomModeError):
+    """Raised only before the operation can change its target or start a process."""
+
+
 def error_record(exc: BaseException) -> ErrorRecord:
     if isinstance(exc, LoomModeError):
         return exc.record

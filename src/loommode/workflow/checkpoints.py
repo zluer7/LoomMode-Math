@@ -235,7 +235,11 @@ def _bounded_execution_paths(output, intent_ref):
     touched = set()
     for call in receipt['tool_audit']:
         action, target = call.get('operation'), call.get('target')
-        if call.get('result') != 'success' or call.get('workspace') != policy.get('workspace'):
+        if call.get('workspace') != policy.get('workspace'):
+            return None
+        if call.get('result') != 'success':
+            if call.get('effects') == 'NOT_APPLIED':
+                continue
             return None
         if action == 'replace_file' and target in policy.get('writable_paths', []) and target in binding.get('scope', []):
             touched.add(target)

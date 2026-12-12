@@ -100,7 +100,7 @@ class ExecutorRuntime:
             value['file_replacement'] = ('This Task verifies existing files and does not permit a replacement.'
                 if policy.verification_checkpoint is not None else
                 'Each loommode_replace_file call replaces one exact occurrence in a current authorized '
-                'writable path. Task-wide limits come from the original Final and Host policy. '
+                'writable path. Parse returned tool JSON text before using the text field; read large files by next_offset. Use several exact edits for a large change. Preflight NOT_APPLIED feedback allows correction or a legal alternative. For UNCONFIRMED effects use authorized read-only inspection and do not repeat the action. Task obligations and limits come from the original Final and Host policy. '
                 'Native Codex tools remain read-only.')
         previous = self._capability_snapshots.setdefault(task_id, copy.deepcopy(value))
         if previous != value:

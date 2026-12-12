@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from loommode.codex.errors import ErrorCategory, ErrorRecord, LoomModeError, error_record
+from loommode.codex.errors import ErrorCategory, ErrorRecord, LoomModeError, ToolPreflightError, error_record
 from .filesystem import BoundedFileSystem, normalize_relative
 from .git import GitRuntime, require_clean_inventory, require_no_commit_evidence
 from .public_research import LEAN_REPOSITORIES, LEAN_SOURCE_TOOL, READ_TOOL, RESEARCH_TOOLS, SEARCH_TOOL, public_research
@@ -125,11 +125,15 @@ class ToolAudit:
     truncated: bool
     error_category: str | None
     research_evidence: dict[str, Any] | None = None
+    call_id: str | None = None
+    effects: str | None = None
+    evidence: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result = asdict(self)
-        if self.research_evidence is None:
-            del result['research_evidence']
+        for optional in ('research_evidence', 'call_id', 'effects', 'evidence'):
+            if result[optional] is None:
+                del result[optional]
         return result
 
 
@@ -146,10 +150,18 @@ READ_ONLY_TOOLS = frozenset(
     }
 ) | RESEARCH_TOOLS
 
-DEVELOPMENT_TOOLS = READ_ONLY_TOOLS | {
-    "loommode_replace_file",
-    "loommode_git_stage",
-    "loommode_git_commit",
+MUTATION_TOOLS = {"loommode_replace_file", "loommode_git_stage", "loommode_git_commit"}
+DEVELOPMENT_TOOLS = READ_ONLY_TOOLS | MUTATION_TOOLS
+# A configured command can write even if its caller has a review profile.
+EFFECTFUL_TOOLS = MUTATION_TOOLS | {"loommode_run_test"}
+REQUIRED_TOOL_ARGUMENTS = {
+    "loommode_read_file": {"path": str},
+    "loommode_replace_file": {"path": str, "expected": str, "replacement": str},
+    "loommode_run_test": {"test_id": str},
+    "loommode_git_stage": {"paths": list},
+    "loommode_git_commit": {"message": str},
+    SEARCH_TOOL: {"query": str}, READ_TOOL: {"version": str},
+    LEAN_SOURCE_TOOL: {"repository": str, "path": str},
 }
 
 
@@ -178,6 +190,7 @@ class BoundedToolRuntime:
         self.phase = ToolPhase.IMPLEMENTATION
         self.poisoned = False
         self._poison_error: ErrorRecord | None = None
+        self._unconfirmed_effect: ErrorRecord | None = None
         self.timeout_termination: dict[str, Any] | None = None
         self.last_commit_receipt: dict[str, Any] | None = None
         self.last_no_commit_evidence: dict[str, Any] | None = None
@@ -328,8 +341,11 @@ class BoundedToolRuntime:
             _tool("loommode_list_files", "List only the host-authorized files.", _object_schema({}, [])),
             _tool(
                 "loommode_read_file",
-                "Read one host-authorized UTF-8 file.",
-                _object_schema({"path": {"type": "string", "enum": read_enum}}, ["path"]),
+                "Read a host-authorized UTF-8 file. Parse the returned JSON text and use .text as the exact anchor. "
+                "Use next_offset with the same path to continue until null; offsets count Unicode characters.",
+                _object_schema({"path": {"type": "string", "enum": read_enum},
+                                "offset": {"type": "integer", "minimum": 0},
+                                "length": {"type": "integer", "minimum": 1}}, ["path"]),
             ),
             _tool("loommode_git_status", "Read Git porcelain status.", _object_schema({}, [])),
             _tool("loommode_git_diff", "Read the unstaged Git diff.", _object_schema({}, [])),
@@ -369,7 +385,8 @@ class BoundedToolRuntime:
             tools.append(
                 _tool(
                     "loommode_replace_file",
-                    "Replace one exact occurrence in an authorized file; development profile required.",
+                    "Replace one exact occurrence in an authorized file; development profile required. "
+                    "Use incremental replacements for large material. The limit applies to each input, not the resulting file.",
                     _object_schema(
                         {
                             "path": {"type": "string", "enum": write_enum},
@@ -416,8 +433,9 @@ class BoundedToolRuntime:
             raise LoomModeError(ErrorCategory.CONFIG_ERROR, "tool audit receipt has already been retired")
         return tuple(self.audit[index - self._audit_base:])
 
-    def has_fatal_failure_since(self, index: int) -> bool:
-        return any(item.error_category is not None for item in self.audit_since(index))
+    def assert_effects_confirmed(self) -> None:
+        if self._unconfirmed_effect is not None:
+            raise LoomModeError(self._unconfirmed_effect.category, "a bounded host operation has unconfirmed effects")
 
     def retire_audit(self, keep: int = 64) -> None:
         with self._lock:
@@ -453,10 +471,13 @@ class BoundedToolRuntime:
             raise failure
         tool_name = params.get("tool")
         arguments = params.get("arguments")
-        if not isinstance(tool_name, str) or not isinstance(arguments, dict):
-            raise LoomModeError(ErrorCategory.TRANSPORT_ERROR, "invalid dynamic tool request")
+        if not isinstance(tool_name, str):
+            raise LoomModeError(ErrorCategory.TRANSPORT_ERROR, "dynamic tool request omitted tool identity")
+        call_id = params.get("callId")
+        call_id = call_id if isinstance(call_id, str) else None
         started = _now()
-        target = self._target(tool_name, arguments)
+        target = self._target(tool_name, arguments) if isinstance(arguments, dict) else None
+        may_apply = False
         exit_status: int | None = None
         truncated = False
         try:
@@ -476,6 +497,11 @@ class BoundedToolRuntime:
                 raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "Promoter acceptance commit gate is closed")
             if tool_name == "loommode_replace_file" and self.phase != ToolPhase.IMPLEMENTATION:
                 raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "implementation write phase is closed")
+            self._check_arguments(tool_name, arguments)
+            if tool_name in EFFECTFUL_TOOLS and self._unconfirmed_effect is not None:
+                raise ToolPreflightError(ErrorCategory.TOOL_PERMISSION_ERROR,
+                                         "earlier operation has unconfirmed effects; use authorized read-only checks")
+            may_apply = tool_name in EFFECTFUL_TOOLS
             output = self._dispatch(tool_name, arguments)
             if isinstance(output, dict):
                 raw_exit = output.get("exit_code")
@@ -498,11 +524,17 @@ class BoundedToolRuntime:
                     truncated=truncated,
                     error_category=None,
                     research_evidence=self._research_evidence(tool_name, arguments, output),
+                    call_id=call_id,
+                    evidence=self._file_evidence(tool_name, output),
                 )
             )
             return {"success": True, "output": output}
         except BaseException as exc:
             record = error_record(exc)
+            if isinstance(exc, ToolPreflightError):
+                may_apply = False
+            if may_apply and self._unconfirmed_effect is None:
+                self._unconfirmed_effect = record
             if record.category == ErrorCategory.TOOL_TIMEOUT:
                 if not self.poisoned:
                     self._poison_error = record
@@ -520,9 +552,36 @@ class BoundedToolRuntime:
                     exit_status=exit_status,
                     truncated=truncated,
                     error_category=record.category.value,
+                    call_id=call_id,
+                    effects="UNCONFIRMED" if may_apply else "NOT_APPLIED",
+                    evidence={"message": record.message} if isinstance(exc, ToolPreflightError) else None,
                 )
             )
-            return {"success": False, "output": {"error": record.as_dict()}}
+            return {"success": False, "output": {"error": record.as_dict(), "target": target,
+                    "effects": self.audit[-1].effects, "call_id": call_id}}
+
+    def _check_arguments(self, tool_name, arguments):
+        if not isinstance(arguments, dict):
+            raise ToolPreflightError(ErrorCategory.TOOL_EXECUTION_ERROR, "tool arguments must be a JSON object")
+        for name, kind in REQUIRED_TOOL_ARGUMENTS.get(tool_name, {}).items():
+            if not isinstance(arguments.get(name), kind):
+                raise ToolPreflightError(ErrorCategory.TOOL_EXECUTION_ERROR,
+                                         f"required argument '{name}' must be {kind.__name__}")
+        if tool_name == "loommode_read_file":
+            for name, minimum in (("offset", 0), ("length", 1)):
+                if name in arguments and (type(arguments[name]) is not int or arguments[name] < minimum):
+                    raise ToolPreflightError(ErrorCategory.TOOL_EXECUTION_ERROR,
+                                             f"'{name}' must be an integer >= {minimum}")
+        if tool_name == "loommode_run_test" and arguments["test_id"] not in self.tests.specs:
+            raise ToolPreflightError(ErrorCategory.TOOL_PERMISSION_ERROR, "test ID is not in the current Host grant")
+
+    @staticmethod
+    def _file_evidence(tool_name, output):
+        if tool_name == "loommode_read_file":
+            return {key: output[key] for key in ("sha256", "offset", "next_offset", "bytes")}
+        if tool_name == "loommode_replace_file":
+            return {key: output[key] for key in ("before_sha256", "after_sha256", "before_bytes", "after_bytes")}
+        return None
 
     @staticmethod
     def _research_evidence(tool_name, arguments, output):
@@ -569,7 +628,8 @@ class BoundedToolRuntime:
         if tool_name == "loommode_list_files":
             return self.files.list_allowed()
         if tool_name == "loommode_read_file":
-            return self.files.read_text(arguments["path"])
+            return self.files.read_text(arguments["path"], offset=arguments.get("offset", 0),
+                                        length=arguments.get("length"))
         if tool_name == "loommode_replace_file":
             return asdict(
                 self.files.replace_text(arguments["path"], arguments["expected"], arguments["replacement"])
