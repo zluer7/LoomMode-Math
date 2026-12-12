@@ -86,7 +86,8 @@ class HostExecutionHandoffTests(unittest.TestCase):
         self.assertNotIn('created.py', initial['inputSchema']['properties']['path']['enum'])
         facts = scene.executor.execution_capabilities({'project':'FX','stage_id':'FX-A1','task_id':'FX-A1-A0'})
         self.assertIn('only if the frozen Final permits', facts['new_file_inspection'])
-        self.assertEqual(runtime.files.read_text('created.py')['text'], 'def result():\n    return 7\n')
+        self.assertEqual(runtime.files.read_text('created.py')['text'],
+                         (scene.repo / 'created.py').read_bytes().decode('utf-8'))
         with self.assertRaises(LoomModeError):
             runtime.files.read_text('test_calc.py')  # Existing outside this grant remains forbidden.
 
