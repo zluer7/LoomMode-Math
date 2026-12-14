@@ -442,7 +442,7 @@
       "target": "DEPENDENCIES.md"
     },
     {
-      "source": "docs/Phase1_Release_Notes.md",
+      "source": "docs/Recovery_Release_Notes.md",
       "target": "RELEASE_NOTES.md"
     },
     {
@@ -466,7 +466,7 @@
       "target": "tools/agent_test_handoff.py"
     },
     {
-      "source": "docs/Retest_START_HERE_zh.md",
+      "source": "README.md",
       "target": "START_HERE.md"
     },
     {
