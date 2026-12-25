@@ -52,9 +52,9 @@ TRIAGE_SCHEMA = obj({'issue_id': text(), 'revision': {'type': 'integer', 'minimu
     'reason': text()})
 KNOWLEDGE_SCHEMA = obj({'stage_id': nullable(text()), 'goal': nullable(text()),
     'plan_ref': nullable(text()), 'approved_plan_summary': text(),
-    'chain': array(obj({'task_id': text(), 'series_id': text(), 'reason': text(), 'outcome': text(),
+    'chain': array(obj({'task_id': text(), 'series_id': nullable(text()), 'reason': text(), 'outcome': text(),
                        'repairs_followups': text(), 'checkpoint_ref': nullable(text()),
-                       'disposition': enum(['ACCEPTED', 'NOT_ACCEPTED']), 'evidence_refs': array(text())})),
+                       'disposition': nullable(enum(['ACCEPTED', 'NOT_ACCEPTED'])), 'evidence_refs': array(text())})),
     'outcomes': text(), 'residuals': array(text()), 'acceptance_ref': nullable(text()), 'acceptance_distinctions': text(),
     'evidence_refs': array(text())})
 COMPLETION_SCHEMA = obj({'scope': enum(['TASK', 'SERIES', 'STAGE', 'MAJOR_PHASE', 'EXPLICIT_BOUNDED_SCOPE']),
@@ -67,7 +67,7 @@ STAGE_PLAN_SCHEMA = obj({'stage_id': text(), 'goal': text(), 'functional_outcome
 ESCALATION_SCHEMA = obj({'origin_role': enum([role.value for role in Role]), 'origin_activity': enum([node.value for node in Node]),
     'stage_id': text(), 'task_id': nullable(text()), 'category': enum(sorted(ESCALATION_CATEGORIES)),
     'reason': text(), 'evidence_refs': array(text()),
-    'requested_treatment': enum(sorted(MEDIATION_OUTCOMES | {'REPORT_CORRECTION'}))})
+    'requested_treatment': enum(sorted(MEDIATION_OUTCOMES | {'REPORT_CORRECTION', 'HANDOFF_CORRECTION'}))})
 MEDIATION_SCHEMA = obj({'handoff_ref': text(), 'outcome': enum(sorted(MEDIATION_OUTCOMES)),
     'reason': text(), 'notice': nullable(text())})
 

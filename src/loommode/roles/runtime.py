@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from time import sleep
-from typing import Any
+from typing import Any, Protocol
 from loommode.codex.adapter import ThinCodexAdapter
 from loommode.codex.context import ContextPurpose, FreshnessState
 from loommode.tools.runtime import ToolPolicy, ToolProfile
@@ -16,60 +16,190 @@ from loommode.tools.filesystem import BoundedFileSystem
 from loommode.tools.public_research import RESEARCH_TOOLS
 from .explanation import (OWNER_STATUS_EXPLANATION, explanation_prompt, explanation_schema,
                           parse_explanation, validate_explanation)
-from loommode.workflow.errors import OutputProblem
+from loommode.workflow.errors import OutputProblem, ReadOnlyHandoffUnavailable
 from .api_review import ApiRolePrompt, API_ROLE_CORRECTION
 
 
-def run_handoff(adapter, *, node, state, receipt_observer=None, **kwargs):
+@dataclass(frozen=True)
+class RuntimeRequest:
+    """Host-assembled invocation facts; declarations never grant capabilities."""
+    node: Node | str
+    project: str
+    stage_id: str
+    task_id: str | None
+    role: str
+    required_refs: tuple[str, ...]
+    materials: dict[str, str]
+    runtime_name: str
+    arguments: dict[str, Any]
+
+    @classmethod
+    def prepare(cls, node, state, arguments, *, role=None, materials=None, runtime_name='codex_app_server'):
+        if not state.get('project') or not state.get('stage_id'):
+            raise WorkflowError('runtime request identity is incomplete')
+        if not arguments.get('thread_id') or not arguments.get('model'):
+            raise WorkflowError('runtime request requires a bound context and model')
+        if arguments.get('tool_profile') not in set(ToolProfile):
+            raise WorkflowError('runtime request requires an explicit tool profile')
+        if not isinstance(runtime_name, str) or not runtime_name.strip():
+            raise WorkflowError('runtime request requires an explicit runtime identity')
+        if arguments.get('output_schema') != result_schema(node, state):
+            raise WorkflowError('runtime request must retain the activity result contract')
+        expected_role = TABLE[node][0].value if node in TABLE else None
+        if node == Node.ROLE_MEMORY_CONSOLIDATION:
+            if role not in {r.value for r in Role if r != Role.EXECUTOR}:
+                raise WorkflowError('memory consolidation requires one bound business role')
+            expected_role = role
+        if expected_role is None or role not in (None, expected_role):
+            raise WorkflowError('runtime request role/activity mismatch')
+        if materials is not None:
+            for field in ('formal_task_intent_ref', 'formal_constraint_ref'):
+                ref = state.get(field)
+                if ref and (ref not in materials or not isinstance(materials[ref], str)
+                            or not materials[ref].strip()):
+                    raise WorkflowError('known mandatory formal role input is missing')
+        return cls(node, state['project'], state['stage_id'], state.get('task_id'),
+                   expected_role or role,
+                   tuple(state[field] for field in ('formal_task_intent_ref', 'formal_constraint_ref')
+                         if state.get(field)), dict(materials or {}), runtime_name, dict(arguments))
+
+
+@dataclass(frozen=True)
+class RuntimeReply:
+    """Turn and effect observation supplied by the trusted runtime, never output JSON."""
+    turn: Any
+    observation: dict[str, Any]
+    provider_evidence: dict[str, Any] | None = None
+
+
+class HandoffRuntime(Protocol):
+    runtime_name: str
+
+    # The trusted Host binds the same authority/Registry used by tool enforcement.
+    authority: Any
+    def start_context(self, **arguments) -> Any: ...
+    def resume_context(self, **arguments) -> Any: ...
+    def preflight_context(self, **arguments) -> Any: ...
+    def execute(self, request: RuntimeRequest, validator) -> RuntimeReply: ...
+    def release(self, context_ref: str, reason: str) -> Any: ...
+
+
+class CodexHandoffRuntime:
+    """Adapt the existing Host-bound Adapter without changing its grants or registry."""
+    runtime_name = 'codex_app_server'
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+
+    @property
+    def authority(self):
+        return self.adapter
+
+    def preflight_context(self, **arguments):
+        check = getattr(self.adapter, 'preflight_context', None)
+        if check:
+            return check(**arguments)
+        if arguments['tool_policy'].normal_supply_authority_ref:
+            raise WorkflowError('entry cannot verify authorized normal supply')
+
+    def start_context(self, **arguments):
+        return self.adapter.start_context(**arguments)
+
+    def resume_context(self, **arguments):
+        return self.adapter.resume_context(**arguments)
+
+    def execute(self, request, validator):
+        from loommode.workflow.failure_evidence import safe_observation
+        turn = self.adapter.run_turn(**request.arguments, result_validator=validator)
+        return RuntimeReply(turn, safe_observation(
+            getattr(self.adapter, 'last_safe_observation', None)))
+
+    def release(self, context_ref, reason):
+        return self.adapter.release_context(context_ref, reason=reason)
+
+
+def _transient_read_only_failure(turn, observation, provider, request):
+    category = provider['category']
+    transient = (category in {'serverOverloaded', 'internalServerError'} or
+                 category in {'httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected'}
+                 and provider['http_status'] in {500, 502, 503, 504})
+    return (request.runtime_name == 'codex_app_server' and transient
+            and request.arguments.get('tool_profile') == ToolProfile.READ_ONLY_REVIEW
+            and not turn.success and turn.error and turn.error.category.value == 'TURN_FAILED'
+            and (turn.error.details or {}).get('status') == 'failed' and turn.terminal_status == 'failed'
+            and observation['thread_correlated'] and observation['turn_correlated']
+            and observation['terminal_status'] == 'failed' and turn.thread_id == request.arguments['thread_id']
+            and bool(turn.turn_id) and not turn.tool_audit)
+
+
+def run_handoff(adapter, *, node, state, receipt_observer=None, runtime=None,
+                handoff_role=None, handoff_materials=None, **kwargs):
     """Keep the complete reply; only a known completed format failure is correctable."""
     captured = []
     def read(raw):
         captured.append(raw)
         return parse_result(raw, node, state)
-    turn = adapter.run_turn(**kwargs, result_validator=read)
+    backend = runtime if runtime is not None else CodexHandoffRuntime(adapter)
+    request = RuntimeRequest.prepare(node, state, kwargs, role=handoff_role,
+                                     materials=handoff_materials, runtime_name=backend.runtime_name)
+    reply = backend.execute(request, read)
+    turn = reply.turn
     from loommode.workflow.failure_evidence import safe_observation
     retry = None
     details = (turn.error.details or {}) if turn.error else {}
-    provider = details.get('turn_error')
-    category = provider.get('codexErrorInfo') if isinstance(provider, dict) else None
-    first = safe_observation(getattr(adapter, 'last_safe_observation', None))
-    if (node == Node.OWNER_SUMMARY and kwargs.get('tool_profile') == ToolProfile.READ_ONLY_REVIEW
-            and not turn.success and turn.error and turn.error.category.value == 'TURN_FAILED'
-            and details.get('status') == 'failed' and category in ('serverOverloaded', 'server_overloaded')
-            and first['thread_correlated'] and first['turn_correlated'] and first['terminal_status'] == 'failed'
-            and turn.thread_id == kwargs['thread_id'] and turn.turn_id and not turn.tool_audit):
+    from loommode.codex.app_server import _safe_turn_error_summary
+    provider = _safe_turn_error_summary({'error': details.get('turn_error')})
+    first = safe_observation(reply.observation)
+    if _transient_read_only_failure(turn, first, provider, request):
         # The original read-only turn reached a correlated failed terminal. The
         # Caller charges any second invocation separately under the same route.
-        retry = {'condition': 'serverOverloaded', 'first_turn_id': turn.turn_id,
+        retry = {'condition': provider['category'], 'first_turn_id': turn.turn_id,
                  'first_terminal': first}
         sleep(10)
         captured.clear()
-        turn = adapter.run_turn(**kwargs, result_validator=read)
+        reply = backend.execute(request, read)
+        turn = reply.turn
     metadata = turn.as_dict()
-    observation=safe_observation(getattr(adapter,'last_safe_observation',None))
+    observation = safe_observation({**(reply.observation or {}),
+        'provider_terminal': _safe_turn_error_summary({'error': (turn.error.details or {}).get('turn_error')})
+        if turn.error and turn.error.category.value == 'TURN_FAILED' else None})
+    if node in {Node.TASK_SELECTION, Node.DECISION_MEDIATION}:
+        read_tools = {'loommode_list_files', 'loommode_read_file'} | RESEARCH_TOOLS
+        metadata['selection_read_only_verified'] = (
+            kwargs['tool_profile'] == ToolProfile.READ_ONLY_REVIEW and turn.terminal_status == 'completed'
+            and turn.thread_id == kwargs['thread_id'] and bool(turn.turn_id)
+            and all(entry.tool in read_tools for entry in turn.tool_audit))
     if receipt_observer:
         receipt_observer(metadata)
+    if turn.thread_id != kwargs['thread_id']:
+        exc = WorkflowError('runtime reply context identity mismatch')
+        exc.safe_observation = observation
+        raise exc
     if (not turn.success and captured and turn.error
             and turn.error.category.value == 'STRUCTURED_OUTPUT_ERROR'
             and turn.terminal_status == 'completed'):
         exc=OutputProblem('role result schema rejected', captured[-1], kwargs['thread_id'], metadata)
         exc.safe_observation=observation
         raise exc
-    if not turn.success or not isinstance(turn.structured_result, dict):
+    if (not turn.success or turn.terminal_status != 'completed' or not turn.turn_id
+            or not captured or not isinstance(turn.structured_result, dict)):
+        if retry is not None and _transient_read_only_failure(
+                turn, observation, observation.get('provider_terminal') or {'category': None}, request):
+            raise ReadOnlyHandoffUnavailable(turn.thread_id, observation, retry)
         exc=WorkflowError('role Adapter invocation failed')
         exc.safe_observation=observation
         raise exc
+    # The common boundary verifies the returned object even for another trusted implementation.
+    validate(turn.structured_result, result_schema(node, state))
     facts = {'model': kwargs['model'], 'reasoning_effort': kwargs['reasoning_effort'],
              'turn_id': turn.turn_id, 'elapsed_ms': turn.elapsed_ms, 'safe_observation': observation,
              'raw_output': captured[-1] if captured else None}
+    if reply.provider_evidence is not None:
+        facts['provider_evidence'] = reply.provider_evidence
     if retry is not None:
         facts['host_read_only_retry'] = retry
-    if node in {Node.TASK_SELECTION, Node.DECISION_MEDIATION}:
-        read_tools = {'loommode_list_files', 'loommode_read_file'} | RESEARCH_TOOLS
-        facts['selection_read_only_verified'] = (
-            kwargs['tool_profile'] == ToolProfile.READ_ONLY_REVIEW and turn.terminal_status == 'completed'
-            and turn.thread_id == kwargs['thread_id'] and bool(turn.turn_id)
-            and all(entry.tool in read_tools for entry in turn.tool_audit))
+    if 'selection_read_only_verified' in metadata:
+        facts['selection_read_only_verified'] = metadata['selection_read_only_verified']
     return Invocation(turn.structured_result, kwargs['thread_id'], metadata=facts)
 
 
@@ -128,6 +258,7 @@ class RoleRuntime:
         if set(role_files) != {Role.PROMOTER, Role.CONSTRAINT, Role.DISCUSSANT, Role.DECISION}:
             raise WorkflowError("four explicit role files are required")
         self.adapter, self.role_files, self.policy, self.profiles = adapter, role_files, tool_policy, profiles
+        self.runtime = CodexHandoffRuntime(adapter)
         self.stage_id = stage_id
         self.contexts: dict[Role, str] = {}
         self.last_metadata: dict[str, Any] | None = None
@@ -162,7 +293,7 @@ class RoleRuntime:
     def renew_contexts(self) -> dict[str, Any]:
         """Lazy rebuilding uses the next current-State/materials prompt, never a transcript."""
         with self._exclusive():
-            release = getattr(self.adapter, "release_context", None)
+            release = self.runtime.release
             if release is None:
                 raise WorkflowError("Adapter does not support verified Context renewal")
             receipts = []
@@ -170,17 +301,17 @@ class RoleRuntime:
                 if self.model_router and self.model_router.driver.owns(thread_id):
                     receipts.append(self.model_router.driver.release(thread_id, 'QUIESCENT_ROLE_RENEWAL'))
                 else:
-                    receipts.append(release(thread_id, reason="QUIESCENT_ROLE_RENEWAL"))
+                    receipts.append(release(thread_id, "QUIESCENT_ROLE_RENEWAL"))
                 del self.contexts[role]
             if self.explanation_context:
-                receipts.append(release(self.explanation_context, reason="QUIESCENT_DECISION_EXPLANATION_RENEWAL"))
+                receipts.append(release(self.explanation_context, "QUIESCENT_DECISION_EXPLANATION_RENEWAL"))
                 self.explanation_context = None
             return {"released": len(receipts), "receipts": receipts,
                     "rehydration": "CURRENT_AUTHORITY_STATE_TASK_SERIES_AND_REFERENCES"}
 
     def _context(self, role: Role, model: str, effort: str) -> str:
         if role not in self.contexts:
-            context = self.adapter.start_context(workspace=self.policy.workspace, model=model, reasoning_effort=effort,
+            context = self.runtime.start_context(workspace=self.policy.workspace, model=model, reasoning_effort=effort,
                                                  purpose=ContextPurpose.READ_ONLY_ROLE, tool_policy=self.policy,
                                                  activity_metadata={"stage": self.stage_id, "role": role.value})
             self.contexts[role] = context.thread_id
@@ -192,14 +323,14 @@ class RoleRuntime:
                     or Path(record.workspace).resolve() != self.policy.workspace.resolve()
                     or metadata.get("stage") != self.stage_id or metadata.get("role") != role.value):
                 raise WorkflowError("cached role Context identity/purpose/profile mismatch")
-            self.adapter.resume_context(thread_id=self.contexts[role], workspace=self.policy.workspace,
+            self.runtime.resume_context(thread_id=self.contexts[role], workspace=self.policy.workspace,
                                         tool_profile=ToolProfile.READ_ONLY_REVIEW)
         return self.contexts[role]
 
     def _explanation_context(self, model: str, effort: str) -> str:
         # The business role policy may allow fixed tests. Presentation gets no file/test/mutation grants.
         if self.explanation_context is None:
-            context = self.adapter.start_context(workspace=self.policy.workspace, model=model, reasoning_effort=effort,
+            context = self.runtime.start_context(workspace=self.policy.workspace, model=model, reasoning_effort=effort,
                 purpose=ContextPurpose.READ_ONLY_ROLE, tool_policy=self.explanation_policy,
                 activity_metadata={"stage": self.stage_id, "role": Role.DECISION.value,
                                    "purpose": OWNER_STATUS_EXPLANATION})
@@ -213,7 +344,7 @@ class RoleRuntime:
                     or not isinstance(metadata, dict) or metadata.get("stage") != self.stage_id
                     or metadata.get("role") != Role.DECISION.value or metadata.get("purpose") != OWNER_STATUS_EXPLANATION):
                 raise WorkflowError("cached explanation Context identity/purpose/profile mismatch")
-            self.adapter.resume_context(thread_id=self.explanation_context, workspace=self.policy.workspace,
+            self.runtime.resume_context(thread_id=self.explanation_context, workspace=self.policy.workspace,
                                         tool_profile=ToolProfile.READ_ONLY_REVIEW)
         return self.explanation_context
 
@@ -235,7 +366,7 @@ class RoleRuntime:
         text = self._role_text(role)
         model, effort = self.profiles.resolve(node, override)
         self.policy.preflight()
-        check = getattr(self.adapter, 'preflight_context', None)
+        check = self.runtime.preflight_context
         if check:
             check(workspace=self.policy.workspace, model=model, reasoning_effort=effort,
                   purpose=ContextPurpose.READ_ONLY_ROLE, tool_policy=self.policy, thread_id=self.contexts.get(role))
@@ -263,7 +394,7 @@ class RoleRuntime:
             if previous and self.model_router.driver.owns(previous):
                 self.model_router.driver.release(previous, 'STATELESS_ROLE_CONTEXT_REPLACED')
             elif previous:
-                self.adapter.release_context(previous, reason='EXPLICIT_PROVIDER_SELECTION_REPLACED_ROLE')
+                self.runtime.release(previous, 'EXPLICIT_PROVIDER_SELECTION_REPLACED_ROLE')
             try:
                 reply = self.model_router.invoke(selection, node=node, state=state, materials=materials,
                     role_prompts=(self._api_role_prompt(role),), policy=self.policy)
@@ -292,7 +423,8 @@ class RoleRuntime:
         prompt = build_prompt(role_text=role_text, activity=node.value, state=state, materials=materials,
                               allowed_schema=schema, profile=(model, effort),
                               current_presence=BoundedFileSystem(self.policy.workspace, readable=self.policy.readable_paths, writable=()).list_allowed()["files"])
-        reply = run_handoff(self.adapter, node=node, state=state, thread_id=self.contexts[role],
+        reply = run_handoff(self.adapter, runtime=self.runtime, node=node, state=state, thread_id=self.contexts[role],
+            handoff_role=role.value, handoff_materials=materials,
             prompt=prompt, model=model, reasoning_effort=effort,
             tool_profile=ToolProfile.READ_ONLY_REVIEW, output_schema=schema,
             receipt_observer=lambda receipt: setattr(self, 'last_metadata', receipt))
@@ -310,7 +442,7 @@ class RoleRuntime:
                 return reply
             text, model, effort = self.preflight(role, node, state, materials, override)
             policy = ToolPolicy(self.policy.workspace, ToolProfile.READ_ONLY_REVIEW, ())
-            context = self.adapter.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
+            context = self.runtime.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
                 purpose=ContextPurpose.READ_ONLY_ROLE, tool_policy=policy,
                 activity_metadata={'stage': self.stage_id, 'role': role.value, 'purpose': 'REPORT_CORRECTION'})
             try:
@@ -325,12 +457,13 @@ class RoleRuntime:
                 prompt = build_prompt(role_text=text + f'\nCorrect the {target} only; no tools or re-execution.',
                     activity=node.value, state=state, materials=materials, allowed_schema=result_schema(node, state),
                     profile=(model, effort))
-                return run_handoff(self.adapter, node=node, state=state, thread_id=context.thread_id,
+                return run_handoff(self.adapter, runtime=self.runtime, node=node, state=state, thread_id=context.thread_id,
+                    handoff_role=role.value, handoff_materials=materials,
                     prompt=prompt, model=model, reasoning_effort=effort, tool_profile=ToolProfile.READ_ONLY_REVIEW,
                     output_schema=result_schema(node, state),
                     receipt_observer=lambda receipt: setattr(self, 'last_metadata', receipt))
             finally:
-                self.adapter.release_context(context.thread_id, reason='REPORT_CORRECTION_COMPLETE')
+                self.runtime.release(context.thread_id, 'REPORT_CORRECTION_COMPLETE')
 
     def explain_status(self, *, question: str, projection: dict[str, Any],
                        materials: dict[str, str]) -> Invocation:
@@ -348,9 +481,15 @@ class RoleRuntime:
             prompt = explanation_prompt(role_text=self._role_text(Role.DECISION), question=question,
                                         projection=projection, materials=materials, profile=(model, effort))
             context_ref = self._explanation_context(model, effort)
-            turn = self.adapter.run_turn(thread_id=context_ref, prompt=prompt, model=model, reasoning_effort=effort,
-                                         tool_profile=ToolProfile.READ_ONLY_REVIEW, output_schema=explanation_schema(),
-                                         result_validator=lambda raw: parse_explanation(raw, set(materials)))
+            arguments = dict(thread_id=context_ref, prompt=prompt, model=model, reasoning_effort=effort,
+                tool_profile=ToolProfile.READ_ONLY_REVIEW, output_schema=explanation_schema())
+            # Presentation has its own fixed contract and never enters the Engine.
+            request = RuntimeRequest(OWNER_STATUS_EXPLANATION, projection['project'], self.stage_id,
+                None, Role.DECISION.value, tuple(materials), dict(materials), self.runtime.runtime_name, arguments)
+            reply = self.runtime.execute(request, lambda raw: parse_explanation(raw, set(materials)))
+            turn = reply.turn
+            if turn.thread_id != context_ref or turn.terminal_status != 'completed' or not turn.turn_id:
+                raise WorkflowError('Decision explanation context/terminal identity mismatch')
             self.last_metadata = turn.as_dict()
             if not turn.success or not isinstance(turn.structured_result, dict):
                 raise WorkflowError(f"Decision explanation failed: {turn.error}")

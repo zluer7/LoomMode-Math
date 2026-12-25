@@ -442,7 +442,7 @@
       "target": "DEPENDENCIES.md"
     },
     {
-      "source": "docs/Recovery_Release_Notes.md",
+      "source": "docs/Release_Notes_v1.1.0-rc.1.md",
       "target": "RELEASE_NOTES.md"
     },
     {
@@ -588,6 +588,18 @@
     {
       "source": "docs/Recovery_Release_Notes.md",
       "target": "docs/Recovery_Release_Notes.md"
+    },
+    {
+      "source": "src/loommode/roles/deepseek_runtime.py",
+      "target": "src/loommode/roles/deepseek_runtime.py"
+    },
+    {
+      "source": "tests/test_host_operation_recovery.py",
+      "target": "tests/test_host_operation_recovery.py"
+    },
+    {
+      "source": "docs/Release_Notes_v1.1.0-rc.1.md",
+      "target": "docs/Release_Notes_v1.1.0-rc.1.md"
     }
   ]
 }

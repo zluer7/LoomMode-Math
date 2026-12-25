@@ -20,29 +20,29 @@ $codexExe = (Get-Command codex.exe).Source
 在你有权使用的普通本地目录克隆仓库，从仓库根目录运行。离线构建需要预先具备 pip、setuptools（至少 68）和 wheel。复现实测结果使用 Python 3.13.5、pip 25.1、setuptools 72.1.0、wheel 0.45.1。若 `$workRoot` 已存在，先改用新的目录名。
 
 ```powershell
-git clone -c core.autocrlf=false --branch v1.0.2-rc.1 https://github.com/zluer7/LoomMode-Math.git
+git clone -c core.autocrlf=false --branch v1.1.0-rc.1 https://github.com/zluer7/LoomMode-Math.git
 Set-Location LoomMode-Math
 python --version
 git --version
 python -m pip show setuptools wheel
 
-$workRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.0.2-rc.1'
+$workRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.1.0-rc.1'
 $candidateRoot = Join-Path $workRoot 'candidate'
 $evidenceRoot = Join-Path $workRoot 'verification'
 python -B tools/agent_test_package.py --source . `
   --specification config/agent_test_package.json --target $candidateRoot `
   --evidence (Join-Path $workRoot 'build-evidence') `
-  --archive (Join-Path $workRoot 'LoomMode-Math-1.0.2-rc.1.zip') `
-  --source-date-epoch 1797093152
+  --archive (Join-Path $workRoot 'LoomMode-Math-1.1.0-rc.1.zip') `
+  --source-date-epoch 1798070400
 ```
 
 `-c core.autocrlf=false` 只用于新检出，保留构建器校验的原始文件字节，包括 `LICENSE`。也可下载 GitHub 的 `Source code (zip)`，解压后进入源码根目录，从 `python --version` 开始。构建器按选定源码清单生成工作包及同名 `.sha256`。工具链及核验方式见 [构建说明](../BUILD.md)。构建完成后，从 [离线安装与核验](#离线安装与核验) 继续。
 
 ## 方式二：下载发行包
 
-在 [GitHub Release](https://github.com/zluer7/LoomMode-Math/releases/tag/v1.0.2-rc.1) 的 Assets 下载产品 ZIP、同名 `.zip.sha256` 和交付清单。在下载目录执行 `Get-FileHash -Algorithm SHA256 -LiteralPath <已下载的文件>`，逐个与同一 Release 的校验值比对。校验一致后再解压或安装。
+在 [GitHub Release](https://github.com/zluer7/LoomMode-Math/releases/tag/v1.1.0-rc.1) 的 Assets 下载产品 ZIP、同名 `.zip.sha256` 和交付清单。在下载目录执行 `Get-FileHash -Algorithm SHA256 -LiteralPath <已下载的文件>`，逐个与同一 Release 的校验值比对。校验一致后再解压或安装。
 
-- `LoomMode-Math-1.0.2-rc.1.zip` 是完整工作包，包含 wheel、工具、配置、角色和定向测试。选用 Release Assets 中的这个 ZIP。GitHub 自动生成的 `Source code (zip)` 走源码路线。
+- `LoomMode-Math-1.1.0-rc.1.zip` 是完整工作包，包含 wheel、工具、配置、角色和定向测试。选用 Release Assets 中的这个 ZIP。GitHub 自动生成的 `Source code (zip)` 走源码路线。
 - `loommode-2.0.0-py3-none-any.whl` 位于完整工作包内。受管任务使用随包工具和配置。
 
 将 ZIP 解压到新目录，把 `$candidateRoot` 指向含 `MANIFEST.json` 的解压根，并为 `$evidenceRoot` 选择一个独立的新目录。本流程使用 Release 校验文件与包内 `MANIFEST.json`、`SHA256SUMS`，无需历史交接件 `HANDOFF.json`。普通数学委托见 [用户指南](User_Guide_zh.md)。
@@ -52,9 +52,9 @@ python -B tools/agent_test_package.py --source . `
 例如，假设当前目录是下载目录，以下两个目标目录均尚未使用，且已核对 ZIP 摘要。
 
 ```powershell
-$candidateRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.0.2-rc.1-package'
-$evidenceRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.0.2-rc.1-verify'
-Expand-Archive -LiteralPath '.\LoomMode-Math-1.0.2-rc.1.zip' -DestinationPath $candidateRoot
+$candidateRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.1.0-rc.1-package'
+$evidenceRoot = Join-Path $env:LOCALAPPDATA 'LoomMode-Math-1.1.0-rc.1-verify'
+Expand-Archive -LiteralPath '.\LoomMode-Math-1.1.0-rc.1.zip' -DestinationPath $candidateRoot
 ```
 
 ## 从旧版升级

@@ -623,8 +623,11 @@ class BoundedToolRuntime:
         if tool_name in {"loommode_git_stage", "loommode_git_commit"} and self.policy.allow_no_dev_change:
             # Optional Tasks cannot turn an existing/unknown user diff into a
             # Task commit by selecting the changed-worktree checkpoint branch.
-            require_clean_inventory(self.task_start_inventory, workspace=str(self.workspace),
-                                    scope=list(self.policy.writable_paths))
+            try:
+                require_clean_inventory(self.task_start_inventory, workspace=str(self.workspace),
+                                        scope=list(self.policy.writable_paths))
+            except LoomModeError as exc:
+                raise ToolPreflightError(exc.record.category, exc.record.message) from exc
         if tool_name == "loommode_list_files":
             return self.files.list_allowed()
         if tool_name == "loommode_read_file":

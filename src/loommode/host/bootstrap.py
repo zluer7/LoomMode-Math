@@ -141,12 +141,12 @@ def inspect_config(path, *, expected_sha256, restart=False, _successor=False, _l
     value = json.loads(raw, object_pairs_hook=unique_json_object)
     required = {'schema_version', 'project', 'stage_id', 'workspace', 'records_root',
                 'runtime_root', 'records_tuple', 'stage_authorization_ref',
-                'authorities', 'roles', 'codex', 'policy', 'task_policies', 'grants'}
-    optional = {'caller_verification_ref', 'followup_scope_grant_ref', 'followup_verification_checkpoint', 'checkpoint_restart',
+                'authorities', 'roles', 'policy', 'task_policies', 'grants'}
+    optional = {'codex', 'api_runtime', 'caller_verification_ref', 'followup_scope_grant_ref', 'followup_verification_checkpoint', 'checkpoint_restart',
                 'public_math_research_ref', 'phase', 'soft_window_policy_ref'}
     if (not isinstance(value, dict) or not required <= set(value) <= required | optional
             or type(value['schema_version']) is not int or value['schema_version'] != 1):
-        raise WorkflowError('explicit Codex-only bootstrap schema required')
+        raise WorkflowError('explicit bootstrap schema required')
     for key in ('project', 'stage_id'):
         identity(value[key])
     roots = {key: _directory(value[key]) for key in ('workspace', 'records_root', 'runtime_root')}
@@ -207,20 +207,38 @@ def inspect_config(path, *, expected_sha256, restart=False, _successor=False, _l
     if not isinstance(roles, dict) or set(roles) != {'Promoter', 'Constraint', 'Discussant', 'Decision'}:
         raise WorkflowError('four explicit fixed role files required')
     role_paths = {role: _pinned(ref)[0] for role, ref in roles.items()}
-    codex = value['codex']
+    api = value.get('api_runtime')
+    has_codex = 'codex' in value
+    if not has_codex and 'api_runtime' not in value:
+        raise WorkflowError('explicit Codex or API runtime required')
+    if 'api_runtime' in value:
+        from loommode.roles.deepseek_runtime import MODELS
+        required_api = {'executor' if has_codex else 'driver', 'connect_on_assembly'}
+        allowed_api = required_api if has_codex else required_api | {'executor'}
+        if (not isinstance(api, dict)
+                or not required_api <= api.keys() <= allowed_api
+                or any(not isinstance(api[k], str) or api[k] not in MODELS for k in ('driver', 'executor') if k in api)
+                or any(k in value for k in ('checkpoint_restart', 'public_math_research',
+                                             'followup_verification_checkpoint'))
+                or not has_codex and 'phase' in value):
+            raise WorkflowError('invalid or unsupported DeepSeek runtime configuration')
+    if has_codex and api is not None and 'caller_verification_ref' not in value:
+        raise WorkflowError('mixed Runtime requires a pinned Caller resource authorization')
+    codex = value.get('codex', {})
     required_codex = {'binary', 'supported_versions'}
-    if (not isinstance(codex, dict) or not required_codex <= set(codex) <= required_codex | {'connect_on_assembly', 'bounded_host_file_edits'}
+    if has_codex and (not isinstance(codex, dict) or not required_codex <= set(codex) <= required_codex | {'connect_on_assembly', 'bounded_host_file_edits'}
             or not isinstance(codex['supported_versions'], list) or not codex['supported_versions']
             or type(codex.get('bounded_host_file_edits', False)) is not bool
             or any(not isinstance(v, str) or not v.strip() for v in codex['supported_versions'])):
         raise WorkflowError('explicit pinned Codex binary and allowed versions required')
-    binary = _binary(codex['binary'])
+    binary = _binary(codex['binary']) if has_codex else None
     grants = value['grants']
     if (not isinstance(grants, dict) or set(grants) != {'allow_progress', 'allow_owner_events', 'local_commit_authorized'}
             or any(type(v) is not bool for v in grants.values())):
         raise WorkflowError('bootstrap requires explicit grants')
-    connect = codex.get('connect_on_assembly', False)
-    if type(connect) is not bool or connect and not grants['allow_progress']:
+    connects = [settings.get('connect_on_assembly', False) for settings in (codex, api or {})]
+    if (any(type(flag) is not bool or flag and not grants['allow_progress'] for flag in connects)
+            or has_codex and api and connects[0] != connects[1]):
         raise WorkflowError('explicit connection requires actual progress authorization in the canonical binding')
     stage_policy = replace(_policy(value['policy'], roots['workspace']), public_math_research=research_ref is not None)
     if not isinstance(value['task_policies'], dict) or not value['task_policies']:
@@ -243,7 +261,7 @@ def inspect_config(path, *, expected_sha256, restart=False, _successor=False, _l
         raise WorkflowError('checkpoint policy requires explicit local Git authorization')
     verification = None
     if 'caller_verification_ref' in value:
-        verification = CallerVerification(value, authorities, task_policies)
+        verification = CallerVerification(value, authorities, task_policies, stage_policy=stage_policy)
     if 'followup_scope_grant_ref' in value and verification is None:
         raise WorkflowError('followup policy requires original Caller verification')
     if 'followup_verification_checkpoint' in value and (
@@ -304,7 +322,8 @@ def _inspect_phase(root):
         value = successor['value']
         if (value['stage_id'] != stage_id or value['project'] != config['project']
                 or successor['roots'] != root['roots'] or value['grants'] != config['grants']
-                or value['codex'] != config['codex'] or value.get('checkpoint_restart')
+                or value.get('codex') != config.get('codex') or value.get('api_runtime') != config.get('api_runtime')
+                or value.get('checkpoint_restart')
                 or successor['authorities'].get(authority_ref) != root['authorities'][authority_ref]):
             raise WorkflowError('successor differs from the approved phase workspace, Client, grants or ordered Stage')
         stages.append((successor, row['request']))
@@ -411,7 +430,11 @@ class CallerVerification:
             raise ValueError('authorization expired')
         return end
 
-    def __init__(self, config, authorities, task_policies):
+    def __init__(self, config, authorities, task_policies, *, stage_policy=None):
+        self.stage_policy = stage_policy
+        self.resource_route = 'existing_chatgpt_subscription_codex_app_server'
+        if 'api_runtime' in config:
+            self.resource_route = 'codex_app_server_with_deepseek_executor' if 'codex' in config else 'deepseek_chat'
         self._pins = dict(config['authorities'])
         self._originals = dict(authorities)
         self._ref = config['caller_verification_ref']
@@ -435,6 +458,8 @@ class CallerVerification:
                 or set(value['scope']) != set(task_policies[value['task_id']].writable_paths)):
             raise WorkflowError('caller verification scope differs from current Host Task policy')
         self.validate_limits(value['approved_limits'])
+        if 'codex' in config and 'api_runtime' in config and value['approved_limits']:
+            raise WorkflowError('combined Runtime limits require unified accounting before dispatch')
         self._refs = [self._ref] + [value[k] for k in
             ('resource_ref', 'preparation_ref', 'owner_source_ref', 'supplement_ref') if k in value]
         if (any(not isinstance(ref, str) or ref.startswith('HOST_') or ref not in authorities or ref not in self._pins
@@ -496,7 +521,7 @@ class CallerVerification:
         self.validate_limits(resource['limits'])
         if (any(resource.get(k) != value.get(k) for k in ('owner_source_ref', 'supplement_ref', 'preparation_ref'))
                 or resource['limits'] != value['approved_limits']
-                or resource['route'] != 'existing_chatgpt_subscription_codex_app_server'):
+                or resource['route'] != self.resource_route):
             raise WorkflowError('caller resource sources, approved limits or route mismatch')
         try:
             self.expiry(resource)
@@ -629,13 +654,16 @@ class CallerVerification:
 
     def selection_input_matches(self, intent):
         # Dynamic follow-on policy still requires a registered Intent and Writer.
-        if self.stage_task_message is not None:
-            scope = intent.get('scope') or []
-            return (intent['workflow_path'] == 'NORMAL' and bool(scope)
-                    and set(scope) <= set(self._input['scope'])
-                    and (intent['task_id'] != self._identity[2] or scope == self._input['scope']))
-        return (intent['task_id'] != self._identity[2]
-                or self._intent_matches(intent, self._identity[2], self._input['scope']))
+        root_task = self._identity[2]
+        if intent['task_id'] == root_task:
+            return ((self.stage_task_message is None or intent['workflow_path'] == 'NORMAL')
+                    and self._intent_matches(intent, root_task, self._input['scope']))
+        if self.stage_task_message is None:
+            return True
+        scope = intent.get('scope') or []
+        return (self.stage_policy is not None and intent['workflow_path'] == 'NORMAL' and bool(scope)
+                and len(set(scope)) == len(scope) and set(scope) <= set(self.stage_policy.writable_paths)
+                and set(self._required).issubset(intent.get('authority_refs', [])))
 
     def _intent_matches(self, intent, task, scope):
         return (intent.get('task_id') == task and intent.get('scope') == scope
@@ -664,10 +692,15 @@ class CallerVerification:
         if activity not in self.activities and not native:
             return result
         if activity == 'TASK_SELECTION':
+            shared = self.stage_policy if self.stage_task_message is not None else None
             result['HOST_CALLER_ROOT_TASK'] = json.dumps({
                 'task_id': original_task, 'scope': self._input['scope'],
                 'required_authority_refs': self._required,
-                'stage_task_scope': self._input['scope'] if self.stage_task_message is not None else None,
+                'stage_task_scope': shared.writable_paths if shared is not None else None,
+                'stage_task_stageable_paths': shared.stageable_paths if shared is not None else None,
+                'stage_task_fixed_tests': [spec.test_id for spec in shared.test_specs] if shared is not None else None,
+                'stage_task_allow_no_dev_change': shared.allow_no_dev_change if shared is not None else None,
+                'verification_only_followup_configured': self.followup_verification_checkpoint,
             }, ensure_ascii=False)
         if not native and not self._required:
             return result
@@ -749,14 +782,30 @@ def _policy(value, workspace):
 def preflight(path, *, expected_sha256):
     facts = inspect_config(path, expected_sha256=expected_sha256)
     return {'status': 'BOOTSTRAP_STATIC_READ_ONLY', 'project': facts['value']['project'],
-            'stage_id': facts['value']['stage_id'], 'third_party_api': 'NOT_CONFIGURED',
+            'stage_id': facts['value']['stage_id'], 'third_party_api': 'DEEPSEEK_CONFIGURED' if facts['value'].get('api_runtime') else 'NOT_CONFIGURED',
             'factory_imported': False, 'state_opened': False, 'writes': 0,
             'codex_authentication': 'NOT_TESTED', 'app_server_protocol': 'NOT_TESTED',
             'models': 'NOT_TESTED', 'writability': 'NOT_TESTED_READ_ONLY',
             'task_result_gate': 'NOT_RUN', 'runtime_host': 'NOT_ASSEMBLED'}
 
 
-def _assemble_engine(facts, artifacts, state, adapter, *, scope_ref=None, soft_window_policy=None):
+def checkpoint_worktree_readiness(facts):
+    """Read-only diagnostics for the actual configured stageable paths."""
+    from loommode.tools.git import GitRuntime
+    from loommode.codex.errors import LoomModeError
+
+    policy = facts['stage_policy']
+    if not facts['value']['grants']['local_commit_authorized']:
+        return {}
+    try:
+        git = GitRuntime(policy.workspace, stageable=policy.stageable_paths, commit_messages=())
+        return {task: git.stage_readiness(list(task_policy.stageable_paths))
+                for task, task_policy in facts['task_policies'].items()}
+    except (LoomModeError, OSError):
+        return {'status': 'PROBE_UNAVAILABLE'}
+
+
+def _assemble_engine(facts, artifacts, state, adapter, *, api_adapter=None, scope_ref=None, soft_window_policy=None):
     from loommode.tools.runtime import ToolPolicy, ToolProfile
     from loommode.roles.runtime import RoleRuntime, current_verified_profiles
     from loommode.workflow.executor import ExecutorRuntime
@@ -775,6 +824,23 @@ def _assemble_engine(facts, artifacts, state, adapter, *, scope_ref=None, soft_w
     shared_tasks = verifier is not None and verifier.stage_task_message is not None
     executor = ExecutorRuntime(adapter, policy, facts['task_policies'], profiles,
                                task_policy_provider=verifier.followup_policy if followup_ref or shared_tasks else None)
+    if api_adapter is not None:
+        from .model_routing import HostModelRouting
+        from loommode.roles.deepseek_runtime import DeepSeekHandoffRuntime
+        from loommode.roles.runtime import ModelProfiles
+
+        def api_profiles(model):
+            return ModelProfiles(dict.fromkeys(profiles.defaults, (model, 'none')), {(model, 'none')})
+
+        api = value['api_runtime']
+        runtime = DeepSeekHandoffRuntime(api_adapter)
+        if api_adapter is adapter:
+            selected = api_profiles(api['executor']) if 'executor' in api else None
+            routing = HostModelRouting.default_runtime(runtime, api_profiles(api['driver']), executor_profiles=selected)
+        else:
+            routing = HostModelRouting.default_runtime(roles.runtime, profiles,
+                executor_runtime=runtime, executor_profiles=api_profiles(api['executor']))
+        routing.bind(roles, executor)
     engine = WorkflowEngine(state, facts['state_store'], artifacts, roles, executor, facts['authorities'],
                             stage_authorization_ref=value['stage_authorization_ref'],
                             local_commit_authorized=value['grants']['local_commit_authorized'],
@@ -837,7 +903,7 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
             or binding['stage_authorization_sha256'] != hashlib.sha256(authority_text.encode('utf-8')).hexdigest()
             or binding['grants'] != value['grants']):
         raise WorkflowError('factory configuration and canonical Authority binding disagree')
-    adapter = engine = None
+    adapter = api_adapter = engine = None
     try:
         if phase:
             canonical_context._verify_lease()
@@ -857,15 +923,28 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
             run_id = 'M' + uuid4().hex
             restart.consume(source, run_id)
             # Old references are historical. The new runtimes start without owned Contexts.
-        adapter = ThinCodexAdapter.from_binary(
-            binary_policy=BinaryPolicy(facts['binary'], tuple(value['codex']['supported_versions'])),
-            process_cwd=roots['workspace'], allowed_workspace_roots=(roots['workspace'],), registry=registry,
-            config=AdapterConfig(executor_workspace_development=True,
-                                 bounded_host_file_edits=value['codex'].get('bounded_host_file_edits', False)),
-            without_app_tools_bridge=True)
+        api = value.get('api_runtime')
+        if api:
+            from loommode.roles.deepseek_runtime import DeepSeekAdapter
+            canonical_context._verify_lease()
+            ledger = _output_path(roots['runtime_root'], roots['runtime_root'] / 'deepseek-calls.jsonl')
+            if ledger.exists():
+                raise WorkflowError('API dispatch ledger already exists')
+            api_adapter = DeepSeekAdapter(roots['workspace'], registry, ledger, canonical_context.writer_lease,
+                                          {api[key] for key in ('driver', 'executor') if key in api})
+        if 'codex' in value:
+            adapter = ThinCodexAdapter.from_binary(
+                binary_policy=BinaryPolicy(facts['binary'], tuple(value['codex']['supported_versions'])),
+                process_cwd=roots['workspace'], allowed_workspace_roots=(roots['workspace'],), registry=registry,
+                config=AdapterConfig(executor_workspace_development=True,
+                                     bounded_host_file_edits=value['codex'].get('bounded_host_file_edits', False)),
+                without_app_tools_bridge=True)
+        else:
+            adapter = api_adapter
         phase_ref = phase[0].authority_ref if phase else None
         windows = phase[2] if phase else facts.get('soft_window_policy')
-        engine = _assemble_engine(facts, artifacts, state, adapter, scope_ref=phase_ref, soft_window_policy=windows)
+        engine = _assemble_engine(facts, artifacts, state, adapter, api_adapter=api_adapter,
+                                  scope_ref=phase_ref, soft_window_policy=windows)
         engine._checkpoint_restarted = closed_receipt is not None
         entry = DecisionEntry(StateProjection(project=value['project'], stage_id=value['stage_id'],
             workspace=roots['workspace'], artifacts=artifacts, registry=registry,
@@ -881,7 +960,7 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
             for successor, _ in stages[1:]:
                 successor_state = WorkflowState(value['project'], successor['value']['stage_id'])
                 candidate = _assemble_engine(successor, _bootstrap_artifacts(successor, grant), successor_state,
-                                             adapter, scope_ref=phase_ref, soft_window_policy=windows)
+                                             adapter, api_adapter=api_adapter, scope_ref=phase_ref, soft_window_policy=windows)
                 host.register_stage_candidate(candidate)
             host.bind_phase_caller(phase_caller_factory(host, grant, stages))
             if grant.open_ended:
@@ -889,7 +968,8 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
                     successor = host._phase_caller.prepare_next_stage(stage_id)
                     stage_state = WorkflowState(value['project'], stage_id)
                     return _assemble_engine(successor, _bootstrap_artifacts(successor, grant),
-                                            stage_state, adapter, scope_ref=phase_ref, soft_window_policy=windows)
+                                            stage_state, adapter, api_adapter=api_adapter,
+                                            scope_ref=phase_ref, soft_window_policy=windows)
 
                 host._open_phase_candidate = next_candidate
         if closed_receipt is not None:
@@ -897,7 +977,9 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
             host._checkpoint_origin = {'run_id': source[0], 'sha256': source[1],
                                        'checkpoint': closed_receipt['checkpoint']}
             canonical_context.restart_completed = True
-        if value['codex'].get('connect_on_assembly', False):
+        if api and api['connect_on_assembly']:
+            api_adapter.connect()
+        if 'codex' in value and value['codex'].get('connect_on_assembly', False):
             # Ownership and cleanup registration precede any app-server launch.
             # The explicit flag selects behavior; actual Stage/Task authority and
             # canonical grants remain the source of permission.
@@ -910,8 +992,11 @@ def create_host(path, *, expected_sha256, canonical_context, phase_caller_factor
             raise
         if engine is not None:
             engine.close_resources()
-        elif adapter is not None:
-            adapter.close()
+        else:
+            if adapter is not None:
+                adapter.close()
+            if api_adapter is not None and api_adapter is not adapter:
+                api_adapter.close()
         raise
 
 

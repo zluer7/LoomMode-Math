@@ -171,4 +171,11 @@ def safe_observation(value, stage='transport'):
             and type(timing['turn_start_sent_or_uncertain']) is bool
             and type(timing['turn_start_acknowledged']) is bool):
         result['transport_timing']=dict(timing)
+    if isinstance(provider := value.get('provider_terminal'), dict):
+        from loommode.codex.app_server import _safe_turn_error_summary
+        category = provider.get('category')
+        if isinstance(category, str):
+            result['provider_terminal'] = _safe_turn_error_summary({'error': {'codexErrorInfo': (
+                {category: {'httpStatusCode': provider.get('http_status')}} if category.startswith('response')
+                or category == 'httpConnectionFailed' else category)}})
     return result

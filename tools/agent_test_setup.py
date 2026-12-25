@@ -13,7 +13,8 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from loommode.host.bootstrap import CallerVerification, _binary, _pinned, _regular, _directory, _output_path, inspect_config
+from loommode.host.bootstrap import (CallerVerification, _binary, _pinned, _regular, _directory, _output_path,
+                                     checkpoint_worktree_readiness, inspect_config)
 from loommode.workflow.errors import WorkflowError
 from loommode.workflow.state import unique_json_object
 
@@ -52,11 +53,13 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
     request = json.loads(_pinned(request_pin)[1], object_pairs_hook=unique_json_object)
     fields = {'project','stage_id','task_id','caller_id','workspace','records_root','runtime_root',
               'records_tuple','owner_source','stage_authority','resource_authorization',
-              'codex','policy'}
-    optional = {'followup_scope_grant', 'local_commit_authorized', 'checkpoint_restart', 'public_math_research',
-                'soft_window_policy', 'followup_verification_checkpoint', 'resource_supplement'}
+              'policy'}
+    optional = {'codex', 'api_runtime', 'followup_scope_grant', 'local_commit_authorized', 'checkpoint_restart', 'public_math_research',
+                'soft_window_policy', 'followup_verification_checkpoint', 'resource_supplement', 'first_task_writable', 'phase_authority'}
     if not isinstance(request, dict) or not fields <= set(request) <= fields | optional:
         raise WorkflowError('explicit one-Task setup request schema required')
+    if not {'codex', 'api_runtime'} & request.keys():
+        raise WorkflowError('explicit Codex or API runtime required')
     local_commit = request.get('local_commit_authorized', False)
     if type(local_commit) is not bool:
         raise WorkflowError('local checkpoint authorization must be explicit')
@@ -95,9 +98,19 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
         root = Path(request[key])
         if target.is_relative_to(root) or root.is_relative_to(target):
             raise WorkflowError('management inputs must be disjoint from live stores/workspace')
-    codex = _resolve_codex_installation(request['codex'])
+    runtimes = {}
+    if 'codex' in request:
+        runtimes['codex'] = {**_resolve_codex_installation(request['codex']), 'connect_on_assembly': activate}
+    if 'api_runtime' in request:
+        if not isinstance(request['api_runtime'], dict):
+            raise WorkflowError('API runtime settings must be an object')
+        runtimes['api_runtime'] = {**request['api_runtime'], 'connect_on_assembly': activate}
+    stage_paths = request['policy']['writable']
+    scope = request.get('first_task_writable', stage_paths)
+    if (not isinstance(scope, list) or not scope or any(not isinstance(path, str) for path in scope)
+            or len(set(scope)) != len(scope) or not set(scope) <= set(stage_paths)):
+        raise WorkflowError('first Task writable paths must be a nonempty ordered subset of the Stage grant')
     target.mkdir(parents=True)
-    scope = copy.deepcopy(request['policy']['writable'])
     prep = {'origin':'CALLER_PREPARATION_MANIFEST', **identity, 'scope':scope,
             'pins':{'setup-request':request_pin,'caller-helper':pin(ROOT/'tools/agent_test_caller.py'),
                     'setup-helper':pin(Path(__file__))}}
@@ -106,21 +119,26 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
                    'prepared-inputs':put(target/'prepared-inputs.json', prep)}
     if 'resource_supplement' in originals:
         authorities['resource-supplement'] = request['resource_supplement']
+    if 'phase_authority' in request:
+        _pinned(request['phase_authority'])
+        authorities['owner-phase'] = request['phase_authority']
     caller = {'origin':'CALLER_VERIFICATION_INPUT', **identity,
               'resource_ref':'approved-resources', 'approved_limits':limits, 'scope':scope, **expected}
     authorities['caller-input'] = put(target/'caller-input.json', caller)
     policy = request['policy']
     if not activate and local_commit:
         policy = {key: policy[key] for key in ('readable', 'writable', 'tests')}
-    task_policy = policy
+    task_policy = {**policy, 'writable': scope}
+    if 'stageable' in policy:
+        task_policy['stageable'] = [path for path in policy['stageable'] if path in scope]
     if any(message.startswith('[{task_id}] ') for message in policy.get('commit_messages', ())):
-        task_policy = {**policy, 'commit_messages': [
+        task_policy['commit_messages'] = [
             message.replace('[{task_id}]', f'[{request["task_id"]}]', 1)
-            if message.startswith('[{task_id}] ') else message for message in policy['commit_messages']]}
+            if message.startswith('[{task_id}] ') else message for message in policy['commit_messages']]
     config = {'schema_version':1, **{k:request[k] for k in ('project','stage_id','workspace','records_root','runtime_root','records_tuple')},
               'stage_authorization_ref':'owner-stage', 'authorities':authorities,
               'roles':{role:pin(ROOT/'config/roles'/(role+'.md')) for role in ('Promoter','Constraint','Discussant','Decision')},
-              'codex':{**codex,'connect_on_assembly':bool(activate)},
+              **runtimes,
               'policy':policy, 'task_policies':{request['task_id']:task_policy},
               'grants':{'allow_progress':bool(activate),'allow_owner_events':bool(activate),'local_commit_authorized':bool(activate and local_commit)},
               'caller_verification_ref':'caller-input'}
@@ -147,7 +165,8 @@ def prepare(request_path, target, *, activate=False, owner_source_sha256=None):
     config_pin = put(target/'bootstrap.json', config)
     # Full original validation before the factory is ever imported. A failed
     # generation is left as evidence and cannot overwrite or activate old output.
-    inspect_config(config_pin['path'], expected_sha256=config_pin['sha256'])
+    facts = inspect_config(config_pin['path'], expected_sha256=config_pin['sha256'])
+    readiness = checkpoint_worktree_readiness(facts)
     helper_pin = pin(ROOT/'tools/agent_test_caller.py')
     factory = '''"""Generated reviewed first-use factory; not an authorization source."""
 import hashlib
@@ -171,7 +190,7 @@ def create_host(*, canonical_context):
         config = json.loads(Path(CONFIG['path']).read_text(encoding='utf-8'))
         supervisor._agent_test_caller = module.install(supervisor, config=config, request_pin=REQUEST)
     return supervisor
-''' % (config_pin, request_pin, helper_pin, bool(activate))
+''' % (config_pin, request_pin, helper_pin, bool(activate and 'codex' in request))
     factory_pin = put(target/'factory.py', factory)
     normalized_authority = originals['stage_authority'].decode('utf-8-sig')
     binding = {'schema_version':1,'project':request['project'],'stage_id':request['stage_id'],
@@ -184,6 +203,8 @@ def create_host(*, canonical_context):
             'authority_authenticated':False,'request_pin':request_pin,'config':config_pin,
             'factory':factory_pin,'new_inputs':str(target),'model_calls':0,
             'limits':'Pins and activation flags do not authenticate or create Owner permission. Actual later Owner authorization is required. No relay attestation/accounting/State/model launch was generated.'}
+    if readiness:
+        result['checkpoint_worktree_readiness'] = readiness
     put(target/'SETUP.json', result)
     put(target/'canonical-binding.json', binding)
     return result

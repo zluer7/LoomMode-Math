@@ -136,6 +136,15 @@ class PostAcceptanceStopTests(unittest.TestCase):
             self.step()
         self.fail('scripted stage did not reach its ordinary review window')
 
+    def test_presentation_history_failure_does_not_block_authorized_dispatch(self):
+        with patch('loommode.host.state_view.task_closure_history',
+                   side_effect=WorkflowError('optional history projection failed')):
+            snapshot = self.client.status()
+            self.assertEqual(snapshot['facts']['issues'], [])
+            self.assertIsNone(snapshot['facts']['task_history'])
+            self.assertEqual(snapshot['facts']['presentation_issues'][0]['source'], 'task_history')
+            self.step()
+
     def expire_scripted_window(self):
         window = copy.deepcopy(self.host.windows.current)
         self.assertEqual(window['duration_seconds'], 1800)

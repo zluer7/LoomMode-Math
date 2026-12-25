@@ -212,11 +212,20 @@ def knowledge_evidence_refs(state):
     return {ref for refs in state.artifact_refs.values() for ref in refs} | {state.stage_input_ref}
 
 
+def knowledge_task_identity(state, task):
+    match = re.fullmatch(rf"({re.escape(state.stage_id)}-[A-Za-z]+)[0-9]+(?:-[RF][0-9]+)?", task)
+    if task not in state.used_task_ids or match is None:
+        raise KnowledgeOutputError("Knowledge Task is not registered under this Stage")
+    checkpoint = state.task_checkpoint_refs.get(task)
+    return {"series_id": match[1], "checkpoint_ref": checkpoint,
+            "disposition": "ACCEPTED" if checkpoint else "NOT_ACCEPTED"}
+
+
 def render_knowledge(knowledge, state, read, *, predecessor_refs=()):
     if not isinstance(knowledge['goal'], str) or not knowledge['goal'].strip():
         raise KnowledgeOutputError("nonempty Stage Knowledge goal required")
     for key in ('approved_plan_summary', 'outcomes', 'acceptance_distinctions'):
-        if not isinstance(knowledge[key], str) or len(knowledge[key].strip()) < 12:
+        if not isinstance(knowledge[key], str) or not knowledge[key].strip():
             raise KnowledgeOutputError("substantive readable Stage Knowledge required")
     if knowledge['stage_id'] != state.stage_id or knowledge['plan_ref'] != state.stage_plan_ref or knowledge['acceptance_ref'] != state.stage_acceptance_ref:
         raise KnowledgeOutputError("Knowledge goal/plan/acceptance provenance mismatch")
@@ -227,18 +236,23 @@ def render_knowledge(knowledge, state, read, *, predecessor_refs=()):
     if len(chain) != len(state.used_task_ids) or {r['task_id'] for r in chain} != set(state.used_task_ids):
         raise KnowledgeOutputError("Knowledge omits actual Task chain")
     refs = [knowledge['plan_ref'], knowledge['acceptance_ref'], *knowledge['evidence_refs']]
-    if not knowledge['evidence_refs'] or not knowledge['residuals']:
+    if not knowledge['evidence_refs'] or not isinstance(knowledge['residuals'], list):
         raise KnowledgeOutputError("Knowledge requires explicit residual assessment and evidence")
     lines = [f'# {state.stage_id} — Stage Knowledge', '', 'Machine accepted; Owner acceptance is false unless separately recorded.', '',
              '## Goal and approved plan', '', knowledge['goal'], '', knowledge['approved_plan_summary'], '',
              f"Plan: {knowledge['plan_ref']}", '', '## Actual Task / Series / checkpoint chain', '']
     for item in chain:
-        if not re.fullmatch(re.escape(state.stage_id) + r'-[A-Za-z]+', item['series_id']):
-            raise KnowledgeOutputError('Knowledge Series is not an actual parent within this fixed Stage')
-        if item['checkpoint_ref'] != state.task_checkpoint_refs.get(item['task_id']) or not re.fullmatch(re.escape(item['series_id']) + r'[0-9]+(?:-[RF][0-9]+)?', item['task_id']) or any(len(item[k].strip()) < 8 for k in ('reason', 'outcome', 'repairs_followups')):
-            raise KnowledgeOutputError("Knowledge lacks reasons/outcomes/Repairs/checkpoints")
-        if item['disposition'] != ('ACCEPTED' if item['checkpoint_ref'] else 'NOT_ACCEPTED') or not item['evidence_refs']:
-            raise KnowledgeOutputError('Knowledge Task acceptance distinction contradicts actual checkpoint evidence')
+        expected = knowledge_task_identity(state, item['task_id'])
+        for field, value in expected.items():
+            if item[field] != value:
+                raise KnowledgeOutputError(
+                    f"Knowledge {item['task_id']} {field} must match the recorded value {value!r}; "
+                    f"received {item[field]!r}. Use null for Host binding.")
+        if any(not isinstance(item[k], str) or not item[k].strip()
+               for k in ('reason', 'outcome', 'repairs_followups')):
+            raise KnowledgeOutputError("Knowledge lacks reasons/outcomes/Repairs")
+        if not item['evidence_refs']:
+            raise KnowledgeOutputError('Knowledge Task requires its own evidence')
         if not item['checkpoint_ref'] and not any(Path(ref.split('#sha256=')[0]).name.startswith(item['task_id'] + '_') for ref in item['evidence_refs']):
             raise KnowledgeOutputError('unaccepted Task lacks its actual named input/report evidence')
         refs.extend(([item['checkpoint_ref']] if item['checkpoint_ref'] else []) + item['evidence_refs'])
@@ -259,6 +273,7 @@ def render_knowledge(knowledge, state, read, *, predecessor_refs=()):
                   f"  Summary: {issue['summary']} Origin: {issue['origin_ref']}",
                   f"  Evidence: {', '.join(issue['evidence_refs'])}; relationship: {issue['relationship'] or 'none declared'}"]
     lines += ['', '## Outcomes and acceptance', '', knowledge['outcomes'], '', knowledge['acceptance_distinctions'], '',
-              f"Acceptance: {knowledge['acceptance_ref']}", '', '## Residuals', '', *[f'- {v}' for v in knowledge['residuals']], '',
+              f"Acceptance: {knowledge['acceptance_ref']}", '', '## Residuals', '',
+              *([f'- {v}' for v in knowledge['residuals']] or ['No residuals declared in this assessment.']), '',
               '## Verified Layer 1 evidence', '', *[f'- {ref}' for ref in dict.fromkeys(refs)], '']
     return '\n'.join(lines)

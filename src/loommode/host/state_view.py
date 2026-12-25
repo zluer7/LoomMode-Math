@@ -23,7 +23,8 @@ ALIASES = {"DECISION_PLAN": "DECISION", "REPORT_RESULT": "DECISION", "SYNC_APPLI
            "OWNER_REQUEST": "DECISION", 'MAJOR_PHASE_PROMOTION': 'DECISION',
            'DECISION_HANDOFF': 'DECISION', 'DECISION_MEDIATION_RESULT': 'DECISION', 'DECISION_NOTICE': 'DECISION',
            'SYNC_RESULT': 'DECISION', 'PROGRAM_INPUT': 'DECISION', 'ISSUE_REPAIR_REQUEST': 'DECISION',
-           'HOST_TASK_FAILURE': 'DECISION', 'HOST_STAGE_FAILURE': 'DECISION', 'HOST_ALLOWANCE_FAMILY': 'DECISION',
+           'HOST_TASK_FAILURE': 'DECISION', 'HOST_STAGE_FAILURE': 'DECISION', 'HOST_OPERATION_BLOCK': 'DECISION',
+           'HOST_ALLOWANCE_FAMILY': 'DECISION',
            'HOST_ALLOWANCE_CONSUMPTION': 'DECISION', 'HOST_ALLOWANCE_GRANT': 'DECISION',
            'HOST_ALLOWANCE_HISTORY': 'DECISION',
            'HOST_CALLER_RELAY_VERIFICATION': 'DECISION',
@@ -138,6 +139,8 @@ class StatusSnapshot:
                          f"{reason}")
         if view["issues"]:
             lines.append(f"另有 {len(view['issues'])} 项证据缺口，见 issues。")
+        if view.get('presentation_issues'):
+            lines.append(f"另有 {len(view['presentation_issues'])} 项展示缺口，见 presentation_issues。")
         presentation = view.get("managed_run", {}).get("presentation")
         if presentation:
             lines.append(f"托管现场：{presentation['state']}；{presentation['reason']}")
@@ -444,6 +447,9 @@ class StateProjection:
             'decision_handoff_ref': state.decision_handoff_ref, 'mediation_result_ref': state.mediation_result_ref,
             'latest_decision_notice_ref': state.latest_decision_notice_ref, 'owner_window_refs': list(state.owner_window_refs)}
         view['gate']['available_events'] = events.get(state.current_node, [])
+        # Keep optional rendering failures out of the control evidence gate.
+        # record() still reports unverified original artifacts in issues.
+        presentation_issues = view['presentation_issues'] = []
         view['owner_notice'] = None
         if state.latest_decision_notice_ref:
             ref = state.latest_decision_notice_ref
@@ -451,6 +457,8 @@ class StateProjection:
                 if record('DECISION', ref)['verification'] != 'VERIFIED':
                     raise WorkflowError('current Decision notice reference is unverified')
                 value = body(ref)
+                if not isinstance(value, dict):
+                    raise WorkflowError('current Decision notice is not a structured object')
                 origin = value.get('origin')
                 if origin == 'STAGE_PLAN_OWNER_NOTICE':
                     kind, notice = 'STAGE_START', value['summary']
@@ -468,16 +476,16 @@ class StateProjection:
                     'body_truncated': len(notice) > 2400, 'verification': 'VERIFIED', 'owner_accepted': False}
                 if kind == 'STAGE_START':
                     view['owner_notice']['window_seconds'] = value.get('window_seconds')
-            except READ_ERRORS as exc:
+            except (*READ_ERRORS, KeyError) as exc:
                 view['owner_notice'] = {'reference': ref, 'verification': 'UNVERIFIED', 'error': str(exc)}
-                issues.append({'source': 'owner_notice', 'reference': ref, 'problem': str(exc)})
+                presentation_issues.append({'source': 'owner_notice', 'reference': ref, 'problem': str(exc)})
         view["activities"] = self.activities.observe(view, materials)
         try:
             view['task_history'] = task_closure_history(self.artifacts, state.used_task_ids, state.artifact_refs,
                                                        state.task_checkpoint_refs, state.task_relationships)
         except READ_ERRORS as exc:
             view['task_history'] = None
-            issues.append({'source': 'task_history', 'reference': None, 'problem': str(exc)})
+            presentation_issues.append({'source': 'task_history', 'reference': None, 'problem': str(exc)})
         # Turn bookkeeping is excluded; changed Context identity/freshness/policy is material.
         context_identity = {role: {"verification": item["verification"],
             "identity": {key: item["record"].get(key) for key in

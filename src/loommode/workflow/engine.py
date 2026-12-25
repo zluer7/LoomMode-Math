@@ -12,13 +12,14 @@ from loommode.codex.errors import LoomModeError
 from loommode.roles.runtime import Invocation
 from .artifacts import ArtifactStore
 from .allowance_history import AllowanceHistorySource, merge_events, merge_reports, evidence_ids
-from .errors import WorkflowError, OutputProblem
+from .errors import (HandoffTreatmentRejected, HostOperationBlocked, MediationOutputRejected, OutputProblem,
+                     ReadOnlyHandoffUnavailable, WorkflowError)
 from .state import StateStore, WorkflowState, identity, unique_json_object
 from .transitions import Action, FRESH_NODES, Node, Role, STOP_NODES, TABLE, TASK_REQUIRED_NODES, HARD_GATE_CATEGORIES
 from .owner_requests import OWNER_INPUT_NODES, parse_owner_request
 from .checkpoints import verify_saved_no_commit, task_closure_history
 from .failure_evidence import failure_evidence, safe_outward_error
-from .governance import (KnowledgeOutputError, ScopeGrant, digest, knowledge_evidence_refs, render_knowledge,
+from .governance import (KnowledgeOutputError, ScopeGrant, digest, knowledge_evidence_refs, knowledge_task_identity, render_knowledge,
                          scope_name, stage_tuple, validate_issue_update, validate_triage)
 from .transitions import WINDOW_NODES
 
@@ -292,7 +293,11 @@ class WorkflowEngine:
         reasons = ([self._resource_degraded] if self._resource_degraded else []) + [
             reason for adapter in adapters for reason in adapter["reasons"]]
         if len(adapters) > 1:
-            reasons.append("Host roles/Executor must share one owned Adapter")
+            from loommode.roles.deepseek_runtime import DeepSeekHandoffRuntime
+            if (type(self.executor.runtime) is not DeepSeekHandoffRuntime
+                    or self.executor.runtime.authority is not self.executor.adapter
+                    or self.executor.adapter.registry is not self.roles.adapter.registry):
+                reasons.append("Host adapters lack a verified shared Context Registry and execution binding")
         reasons.extend(reason for backend in managed for reason in backend.get('reasons', []))
         if any(not backend['healthy'] for backend in managed) and not reasons:
             reasons.append("managed implementation resource health unproved")
@@ -415,7 +420,37 @@ class WorkflowEngine:
         check = getattr(self.executor, 'review_context_conversion_available', None)
         return bool(check(state.active_review_context_ref)) if check else True
 
+    def _knowledge_recovery_materials(self, state, node):
+        if node != Node.DECISION_MEDIATION or not state.decision_handoff_ref:
+            return None
+        finding = self.artifacts.read_json(state.decision_handoff_ref)
+        if (finding['requested_treatment'] != 'HOST_OPERATION_RECOVERY'
+                or finding['resume_node'] != Node.STAGE_KNOWLEDGE.value):
+            return None
+        receipt_ref = finding['original_result_ref']
+        receipt = self.artifacts.read_json(receipt_ref)
+        materials = dict(self.authority)
+        unavailable = receipt['facts'].get('reference')
+        sources = [state.decision_handoff_ref, receipt_ref, unavailable, receipt['knowledge_output_ref'],
+                   state.stage_plan_ref,
+                   state.stage_acceptance_ref, state.formal_task_intent_ref,
+                   state.formal_constraint_ref, state.acceptance_ref,
+                   state.latest_execution_report_ref, *state.task_checkpoint_refs.values()]
+        for ref in dict.fromkeys(source for source in sources if source):
+            try:
+                materials[ref] = self.artifacts.read(ref)
+            except WorkflowError as problem:
+                if ref != unavailable or not isinstance(problem.__cause__, OSError):
+                    raise
+                materials['HOST_UNAVAILABLE_KNOWLEDGE_SOURCE'] = json.dumps({
+                    'reference': ref, 'outcome': 'UNAVAILABLE_NOT_READ',
+                    'receipt_ref': receipt_ref, 'continuation': 'Original pinned read must succeed.'})
+        return materials
+
     def _materials(self, state: WorkflowState, node: Node, owner_request_refs: tuple[str, ...] = ()) -> dict[str, str]:
+        recovery = self._knowledge_recovery_materials(state, node)
+        if recovery is not None:
+            return recovery
         materials = dict(self.authority)
         procedural_authority = set()
         if node not in {Node.DECISION_MEDIATION, Node.PROMOTER_RESULT_REVIEW}:
@@ -499,10 +534,32 @@ class WorkflowEngine:
             if refs:
                 materials['HOST_OWNER_WINDOW_INPUTS'] = json.dumps([{'reference': ref, **self._owner_request(state, ref)} for ref in refs], ensure_ascii=False)
         if node == Node.TASK_SELECTION and state.mediation_result_ref:
+            directions = dict.fromkeys((*self._refs(state, 'DECISION_MEDIATION_RESULT'), state.mediation_result_ref))
+            for ref in directions:
+                direction = self.artifacts.read_json(ref)
+                finding_ref = direction['mediation']['handoff_ref']
+                finding = self.artifacts.read_json(finding_ref)
+                if ref == state.mediation_result_ref or (finding['stage_id'], finding['task_id']) == (
+                        state.stage_id, state.task_id):
+                    materials[finding_ref] = self.artifacts.read(finding_ref)
+                    materials[ref] = self.artifacts.read(ref)
+        if (state.last_completed_activity == Node.DECISION_MEDIATION.value and state.mediation_result_ref
+                and node not in FRESH_NODES):
             direction = self.artifacts.read_json(state.mediation_result_ref)
             finding_ref = direction['mediation']['handoff_ref']
-            for ref in (finding_ref, state.mediation_result_ref):
-                materials[ref] = self.artifacts.read(ref)
+            finding = self.artifacts.read_json(finding_ref)
+            recovery_review = (node == Node.PROMOTER_RESULT_REVIEW
+                               and finding['requested_treatment'] == 'HOST_OPERATION_RECOVERY')
+            if finding['resume_node'] == node.value or recovery_review:
+                materials[finding_ref] = self.artifacts.read(finding_ref)
+                materials[state.mediation_result_ref] = self.artifacts.read(state.mediation_result_ref)
+                if recovery_review:
+                    ref = finding['original_result_ref']
+                    materials[ref] = self.artifacts.read(ref)
+                    materials['HOST_OPERATION_RECOVERY_POLICY'] = (
+                        'Review the Decision direction and existing accepted result. Use TASK_ACCEPTED to request '
+                        'a fresh mechanical preflight under the original binding, without replacing its acceptance. '
+                        'No implementation replay, index repair, scope change or fabricated checkpoint.')
         if node == Node.DECISION_MEDIATION:
             handoff = self.artifacts.read_json(state.decision_handoff_ref)
             materials[state.decision_handoff_ref] = self.artifacts.read(state.decision_handoff_ref)
@@ -510,6 +567,11 @@ class WorkflowEngine:
                 materials[ref] = self.authority[ref] if ref in self.authority else self.artifacts.read(ref)
             materials['HOST_MEDIATION_POLICY'] = json.dumps({'protected_categories': sorted(HARD_GATE_CATEGORIES),
                 'boundary': 'Decision judges the supplied finding. Protected categories require HARD_GATE or SAFE_STOP. No new Intent, grant, retry, tool permission or frozen Final rewrite. Planner owns any adjustment/derived Intent. Owner-window inputs require plan revision and a new notice/window, or an explicit COMPLETE_STAGE_REVIEW receipt for bounded early review.'})
+            if handoff['requested_treatment'] == 'HOST_OPERATION_RECOVERY':
+                materials['HOST_OPERATION_RECOVERY_POLICY'] = (
+                    'An accepted Task still owes its checkpoint. RETAIN_INTERNAL with a concrete Promoter '
+                    'direction permits review and a new mechanical probe. Protected effects or an unproved '
+                    'baseline require a safe stop. Preserve the report and original acceptance.')
         if node in FRESH_NODES:
             materials["HOST_FRESH_REVIEW_SCOPE"] = json.dumps({
                 "activity": node.value,
@@ -585,6 +647,10 @@ class WorkflowEngine:
                 refs = [ref for ref in refs if f"{state.task_id}_" in ref]
             if refs:
                 materials[refs[-1]] = self.artifacts.read(refs[-1])
+        if node == Node.TASK_SELECTION:
+            for ref in (state.stage_plan_ref, state.stage_plan_decision_ref):
+                if ref:
+                    materials[ref] = self.artifacts.read(ref)
         if node == Node.TASK_SELECTION and state.task_id:
             # A follow-up needs the just-completed Task's failure/repair facts,
             # not remembered locators or every earlier milestone's history.
@@ -705,6 +771,7 @@ class WorkflowEngine:
                                                if f"{state.task_id}_INDEPENDENT_REVIEW_" in ref],
                 "review_context_ref": state.active_review_context_ref if available else None,
                 "ordinary_repair_executor_ref": state.executor_context_ref,
+                "ordinary_repair_on_current_evidence": self._allowance_available(state, 'repair'),
                 "managed_findings_only": managed,
                 "named_post_repair_review_available": self._owner_post_repair_review_available(state),
             }, ensure_ascii=False)
@@ -783,6 +850,7 @@ class WorkflowEngine:
         if node == Node.STAGE_KNOWLEDGE:
             materials['HOST_STAGE_KNOWLEDGE_INPUT'] = json.dumps({
                 **self._knowledge_binding(state), 'task_checkpoints': state.task_checkpoint_refs,
+                'task_chain': {task: knowledge_task_identity(state, task) for task in state.used_task_ids},
                 'evidence_refs': sorted((knowledge_evidence_refs(state) | self._predecessor_materials(state).keys()).intersection(materials)),
             }, ensure_ascii=False)
         return materials
@@ -848,6 +916,23 @@ class WorkflowEngine:
             return ref
         return None
 
+    def _intent_refs_match(self, intent, supplied):
+        refs = intent['authority_refs']
+        if not any(ref in self.authority for ref in refs):
+            return False
+        for ref in refs:
+            if ref not in supplied:
+                return False
+            if ref in self.authority:
+                continue
+            path, separator, pin = ref.rpartition('#sha256=')
+            if not separator or len(pin) != 64 or not Path(path).is_absolute():
+                return False
+            # The material was supplied as formal evidence. A changed file is
+            # an actual provenance failure, never a corrected model citation.
+            self.artifacts.read(ref)
+        return True
+
     def _task_intent(self, state: WorkflowState, result: dict[str, Any], owner_request_refs: tuple[str, ...] = ()) -> Node:
         intent = result["intent"]
         if intent is None:
@@ -874,9 +959,7 @@ class WorkflowEngine:
         # an additional Host permission grant. Require an actual authority anchor
         # and accept only materials explicitly supplied to this invocation.
         supplied_refs = self._materials(state, Node(state.current_node), owner_request_refs)
-        if (not intent["scope"] or not intent["authority_refs"] or
-                not any(ref in self.authority for ref in intent["authority_refs"]) or
-                any(ref not in supplied_refs for ref in intent["authority_refs"])):
+        if not intent['scope'] or not self._intent_refs_match(intent, supplied_refs):
             raise WorkflowError("Intent missing authorized scope/material references")
         if intent["workflow_path"] == "FAST":
             if not intent["fast_authorization_ref"] or intent["fast_authorization_ref"] not in self.authority or not intent["execution_input"]:
@@ -1242,7 +1325,9 @@ class WorkflowEngine:
         legacy_implementation = (state.workflow_path != 'NORMAL' or self._managed_selected(state.task_id)
                                  or bool(self.history_sources))
         capacity = {'implementation': 3 if legacy_implementation else None,
-                    'repair': 1, 'treatment': 1, 'decision_flow': 1}
+                    'repair': 1 if legacy_implementation else None,
+                    'treatment': 1 if legacy_implementation else None,
+                    'decision_flow': 1 if legacy_implementation else None}
         blockers = set()
         for alias in ('HOST_ALLOWANCE_CONSUMPTION', 'HOST_ALLOWANCE_GRANT'):
             refs = state.artifact_refs.get(alias, [])
@@ -1294,7 +1379,54 @@ class WorkflowEngine:
 
     def _allowance_available(self, state, kind):
         totals = self._allowance_totals(state)
-        return totals[kind] < totals['capacity'][kind]
+        limit = totals['capacity'][kind]
+        if limit is None:
+            return True
+        if kind == 'repair' and totals[kind] >= limit:
+            return self._new_repair_basis(state) is not None
+        return totals[kind] < limit
+
+    def _repair_basis(self, state):
+        """Measure a new confirmed bounded work product, never a new report alone."""
+        adapter = getattr(self.executor, 'adapter', None)
+        if (state.workflow_path != 'NORMAL' or not state.task_id or state.acceptance_ref
+                or self.history_sources or self._managed_selected(state.task_id)
+                or self._allowance_family(state) != state.task_id or self._refs(state, 'HOST_ALLOWANCE_GRANT')
+                or not getattr(getattr(adapter, 'config', None), 'bounded_host_file_edits', False)
+                or not getattr(self.executor, '_execution_evidence', {}).get(state.task_id)):
+            return None
+        original = self._execution_material(state)
+        if original is None:
+            return None
+        evidence = original['evidence']
+        receipt = evidence['adapter_receipt']
+        if receipt['terminal_status'] != 'completed':
+            return None
+        workspace = self.executor.stage_policy.workspace
+        scope = set(evidence['binding']['scope'])
+        mutations = {}
+        for fact in receipt['tool_audit']:
+            if fact['tool'] == 'loommode_replace_file' and fact['result'] == 'success' and fact['target'] in scope:
+                mutations[fact['target']] = fact['evidence']['after_sha256']
+        if not mutations:
+            return None
+        from loommode.tools.filesystem import WorkspaceGuard
+        hashes = {}
+        for name in sorted(scope):
+            _, path = WorkspaceGuard.target(workspace, name, must_exist=True)
+            with path.open('rb') as stream:
+                hashes[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if any(hashes[name] != sha for name, sha in mutations.items()):
+            raise WorkflowError('bounded repair content differs from its confirmed tool effect')
+        return digest(json.dumps(hashes, sort_keys=True))
+
+    def _new_repair_basis(self, state):
+        basis = self._repair_basis(state)
+        if basis is None:
+            return None
+        earlier = [row['source'].get('confirmed_content') for ref in self._refs(state, 'HOST_ALLOWANCE_CONSUMPTION')
+                   if (row := self.artifacts.read_json(ref))['task_id'] == state.task_id and row['kind'] == 'repair']
+        return basis if earlier and None not in earlier and basis not in earlier else None
 
     def _ordinary_implementation_source(self, state, source):
         uses = [self.artifacts.read_json(ref) for ref in self._refs(state, 'HOST_ALLOWANCE_CONSUMPTION')]
@@ -1310,7 +1442,7 @@ class WorkflowEngine:
             raise WorkflowError('repeat implementation requires an actual Task repair decision')
         self.artifacts.assert_task_reference(ref, 'DECISION', state.task_id)
         repair = self.artifacts.read_json(ref)
-        if (not any(row['kind'] == 'repair' and row['source'] == repair for row in uses)
+        if (not any(row['kind'] == 'repair' and row['source'].get('repair_decision', row['source']) == repair for row in uses)
                 or any(row['source'].get('repair_ref') == ref for row in attempts)):
             raise WorkflowError('Task repair must have one unused Host-recorded decision')
         return {**source, 'repair_ref': ref}
@@ -1318,6 +1450,11 @@ class WorkflowEngine:
     def _consume_allowance(self, state, kind, source):
         totals = self._allowance_totals(state)
         limit = totals['capacity'].get(kind)
+        if kind == 'repair':
+            basis = self._repair_basis(state) if limit is None or totals[kind] < limit else self._new_repair_basis(state)
+            if basis is not None:
+                source = {'repair_decision': source, 'confirmed_content': basis}
+                limit = None
         if limit is not None and totals[kind] >= limit:
             raise WorkflowError(f'{kind} allowance exhausted for actual causal family')
         if kind == 'implementation' and limit is None:
@@ -1514,6 +1651,9 @@ class WorkflowEngine:
             if ref not in self.authority:
                 self.artifacts.read(ref)
         key = '|'.join((state.stage_id, state.task_id or '', actor.value, node.value, escalation['category'], state.active_blocker_id or ''))
+        if escalation['requested_treatment'] == 'HANDOFF_CORRECTION':
+            plan_pin = (state.stage_plan_ref or '').rpartition('#sha256=')[2]
+            key += '|handoff|' + plan_pin
         count = state.mediation_counts.get(key, 0)
         category = escalation['category']
         if (node == Node.TASK_SELECTION and category == 'INTERNAL_FINDING'
@@ -1568,9 +1708,9 @@ class WorkflowEngine:
             'reason': reason, 'evidence_refs': [], 'requested_treatment': 'HARD_GATE'}
         return Node.DECISION_MEDIATION
 
-    def _record_output(self, state, node, invocation):
+    def _record_output(self, state, node, invocation, *, rejected=False):
         assignment = ((invocation.metadata or {}).get('selection') or {}).get('task_assignment')
-        if not assignment and node not in {Node.EXECUTOR_IMPLEMENT, Node.INDEPENDENT_REVIEW, Node.STAGE_ACCEPTANCE,
+        if not rejected and not assignment and node not in {Node.EXECUTOR_IMPLEMENT, Node.INDEPENDENT_REVIEW, Node.STAGE_ACCEPTANCE,
                         Node.PROMOTER_RESULT_REVIEW,
                         Node.DECISION_MEDIATION, Node.DECISION_REVIEW, Node.DECISION_RE_REVIEW,
                         Node.STAGE_KNOWLEDGE, Node.STAGE_ISSUE_TRIAGE, Node.TASK_SELECTION}:
@@ -1675,17 +1815,21 @@ class WorkflowEngine:
         state.artifact_refs.setdefault('REPORT_RESULT', []).append(report_ref)
 
     def _correction(self, state, node, materials, problem, override=None, *, call_state=None,
-                    original_output_ref=None):
+                    original_output_ref=None, actor=None):
+        actor = actor or TABLE[node][0]
         key = f'report-correction|{state.task_id}|{node.value}'
+        if node == Node.DECISION_MEDIATION:
+            key += '|' + state.decision_handoff_ref
+        elif node == Node.ROLE_MEMORY_CONSOLIDATION:
+            key += '|' + actor.value
         if state.mediation_counts.get(key):
             raise problem
         state.mediation_counts[key] = 1
-        self.store.save(state)  # Never replenish the one correction after failure.
+        self.store.save(state)  # Claim this mechanical correction before dispatch.
         inputs = {**materials, 'HOST_REPORT_CORRECTION': str(problem),
                   'HOST_ORIGINAL_OUTPUT': problem.raw,
-                  'HOST_REPORT_ONLY': 'Correct materials once. No implementation, tests, Git or tools. '
+                  'HOST_REPORT_ONLY': 'Correct the rejected handoff. No implementation, tests, Git or tools. '
                                       'Preserve actual failures/evidence; do not invent missing facts.'}
-        actor = TABLE[node][0]
         input_state = call_state if call_state is not None else state.as_dict()
         if original_output_ref is not None:
             if original_output_ref not in state.artifact_refs.get('ROLE_OUTPUT', []):
@@ -1730,22 +1874,28 @@ class WorkflowEngine:
         return (self.executor.correct_report(node, input_state, inputs, override) if actor == Role.EXECUTOR else
                 self.roles.correct_report(actor, node, input_state, inputs, override))
 
-    def _invoke_handoff(self, state, node, call_state, materials, override):
-        actor = TABLE[node][0]
+    def _invoke_handoff(self, state, node, call_state, materials, override, *, memory_role=None):
+        actor = memory_role or TABLE[node][0]
         def checked_handoff(reply, activity=node):
             # The outer step has no Invocation until this boundary returns.
             try:
-                return self._check_handoff(activity, reply.result, state, reply.context_ref)
+                return self._check_handoff(activity, reply.result, state, reply.context_ref,
+                                           memory_role=memory_role, materials=materials)
             except Exception as problem:
                 if getattr(problem, 'safe_observation', None) is None:
                     from .failure_evidence import safe_observation
                     metadata = reply.metadata or {}
                     problem.safe_observation = safe_observation({
                         **metadata.get('safe_observation', {}), 'stage': 'handoff'})
+                if isinstance(problem, OutputProblem):
+                    problem.metadata = {**(reply.metadata or {}), **(problem.metadata or {})}
                 raise
         reply = None
         try:
-            if self._resolved_output(state, node):
+            resolved = self._resolved_output(state, node)
+            if resolved and memory_role is not None:
+                resolved = self.artifacts.read_json(state.decision_handoff_ref)['origin_role'] == memory_role.value
+            if resolved:
                 value = self.artifacts.read_json(self._refs(state, 'DECISION_RESOLVED_OUTPUT')[-1])
                 metadata = {'origin': 'DECISION_INTERPRETED_OUTPUT'}
                 if node == Node.EXECUTOR_IMPLEMENT:
@@ -1770,16 +1920,17 @@ class WorkflowEngine:
             reply = self._record_output(state, node, reply)
             reply = replace(reply, result=checked_handoff(reply))
         except OutputProblem as problem:
-            failed_output = self._record_output(state, node, Invocation({}, problem.context_ref,
-                metadata={**(problem.metadata or {}), 'raw_output': problem.raw, 'problem': str(problem)}))
-            if node not in {Node.EXECUTOR_IMPLEMENT, Node.INDEPENDENT_REVIEW, Node.PROMOTER_RESULT_REVIEW,
-                            Node.DECISION_MEDIATION, Node.DECISION_REVIEW, Node.DECISION_RE_REVIEW,
-                            Node.STAGE_ISSUE_TRIAGE, Node.STAGE_KNOWLEDGE, Node.TASK_SELECTION}:
+            # Only completed output rejection is recoverable here, before applying
+            # its proposed artifacts/routes. Never interpret a Git/effect failure.
+            if node == Node.EXECUTOR_LOCAL_COMMIT:
                 raise
+            failed_output = self._record_output(state, node, Invocation({}, problem.context_ref,
+                metadata={**(problem.metadata or {}), 'raw_output': problem.raw, 'problem': str(problem)}),
+                rejected=True)
+            original_output_ref = (reply.host_output_ref if reply else None) or failed_output.host_output_ref
             try:
-                original_output_ref = (reply if reply is not None else failed_output).host_output_ref
                 reply = self._correction(state, node, materials, problem, override, call_state=call_state,
-                                         original_output_ref=original_output_ref)
+                                         original_output_ref=original_output_ref, actor=actor)
                 if node in {Node.TASK_SELECTION, Node.DECISION_MEDIATION}:
                     original = self.artifacts.read_json(original_output_ref)
                     if (original.get('invocation') or {}).get('selection_read_only_verified') is not True:
@@ -1787,19 +1938,34 @@ class WorkflowEngine:
                 reply = self._record_output(state, node, reply)
                 reply = replace(reply, result=checked_handoff(reply))
             except OutputProblem as remaining:
-                self._record_output(state, node, Invocation({}, remaining.context_ref,
-                    metadata={**(remaining.metadata or {}), 'raw_output': remaining.raw, 'problem': str(remaining)}))
-                if actor == Role.DECISION:
-                    raise  # No recursive arbitration after the arbitrator's one correction.
-                treatment = 'RETAIN_INTERNAL' if node == Node.TASK_SELECTION else 'REPORT_CORRECTION'
+                rejected = self._record_output(state, node, Invocation({}, remaining.context_ref,
+                    metadata={**(remaining.metadata or {}), 'raw_output': remaining.raw, 'problem': str(remaining)}),
+                    rejected=True)
+                if node == Node.DECISION_MEDIATION:
+                    raise MediationOutputRejected(rejected.host_output_ref) from remaining
+                treatment = ('REPORT_CORRECTION' if node in {Node.EXECUTOR_IMPLEMENT, Node.INDEPENDENT_REVIEW,
+                             Node.PROMOTER_RESULT_REVIEW} else 'HANDOFF_CORRECTION')
                 metadata = None
                 if node == Node.TASK_SELECTION:
                     original = self.artifacts.read_json(original_output_ref).get('invocation') or {}
-                    corrected = remaining.metadata or (reply.metadata if reply is not None else None) or {}
                     metadata = {'selection_read_only_verified': all(
-                        source.get('selection_read_only_verified') is True for source in (original, corrected))}
+                        source.get('selection_read_only_verified') is True
+                        for source in (original, remaining.metadata or {}))}
                 return self._output_escalation(state, node, str(remaining), problem.context_ref,
-                                               treatment=treatment, metadata=metadata)
+                    treatment=treatment, metadata=metadata, actor=actor,
+                    evidence_refs=list(dict.fromkeys([original_output_ref, failed_output.host_output_ref,
+                                                     rejected.host_output_ref])))
+        except ReadOnlyHandoffUnavailable as problem:
+            if node in FRESH_NODES or node in {Node.DECISION_MEDIATION, Node.ROLE_MEMORY_CONSOLIDATION}:
+                raise
+            metadata = {'safe_observation': problem.safe_observation,
+                        'host_read_only_retry': problem.prior_retry,
+                        'host_read_only_unavailable': True,
+                        'selection_read_only_verified': True}
+            observed = self._record_output(state, node, Invocation({}, problem.context_ref, metadata=metadata), rejected=True)
+            return self._output_escalation(state, node, str(problem), problem.context_ref,
+                treatment='RETAIN_INTERNAL', metadata=metadata, actor=actor,
+                evidence_refs=[observed.host_output_ref])
         except WorkflowError as problem:
             facts = getattr(problem, 'native_test_receipt', None)
             execution = getattr(problem, 'host_execution_evidence', None)
@@ -1847,12 +2013,111 @@ class WorkflowEngine:
                 return self._output_escalation(state, node, str(remaining), reply.context_ref)
         return reply
 
-    def _check_handoff(self, node, result, state, context_ref=None):
+    def _handoff_boundary_error(self, node, result, state):
+        if result['sync'] and node != Node.STAGE_CLOSE_SYNC:
+            return 'Use an empty sync array outside STAGE_CLOSE_SYNC.'
+        allowed = set(allowed_artifact_kinds(node))
+        if any(artifact['kind'] not in allowed for artifact in result['artifacts']):
+            return f'Artifacts for {node.value} must use the allowed kinds: {sorted(allowed)}.'
+        if result['issues'] and node in {Node.STAGE_ISSUE_TRIAGE, Node.STAGE_MACHINE_CLOSE,
+                                       Node.STAGE_CLOSE_SYNC, Node.STAGE_KNOWLEDGE, Node.OWNER_SUMMARY}:
+            return 'New close findings must be registered before fresh acceptance and triage.'
+        if (node == Node.PROMOTER_RESULT_REVIEW and self._checkpoint_recovery_review(state)
+                and result['action'] not in {Action.TASK_ACCEPTED.value, Action.REQUEST_DECISION.value}):
+            return 'Review only the remaining checkpoint obligation or refer it back to Decision.'
+        if node == Node.STAGE_PLANNING and result['action'] == Action.PLAN_READY:
+            plan = result['stage_plan']
+            if not plan or plan['stage_id'] != state.stage_id:
+                return f'PLAN_READY requires stage_plan with the actual Stage ID {state.stage_id}.'
+            if state.stage_input_ref not in plan['authority_refs'] or any(
+                    ref not in self.authority for ref in plan['authority_refs']):
+                return f'Stage plan authority_refs must include {state.stage_input_ref} and use only actual Authority keys.'
+        if node == Node.STAGE_PLAN_DECISION and result['action'] == Action.PLAN_ACCEPTED and not result['owner_summary']:
+            return 'PLAN_ACCEPTED requires a substantive owner_summary notice.'
+        if node == Node.PROMOTER_DECISION_ACCEPTANCE:
+            action = result['action']
+            if action == Action.DECISION_ACCEPTED and state.formal_constraint_ref and (
+                    state.normal_repair_used or state.decision_treatment_used):
+                return ('The unchanged Final cannot authorize another implementation. Use REQUEST_INDEPENDENT_REVIEW '
+                        'for a complete saved report requiring fresh review, or raise a typed finding for remaining work.')
+            if action == Action.REQUEST_INDEPENDENT_REVIEW:
+                reports = self._refs(state, 'REPORT_RESULT')
+                if (not state.formal_constraint_ref or not state.latest_execution_report_ref or not reports
+                        or state.independent_review_used
+                        or not self._executor_report_eligible(state, self.artifacts.read_json(reports[-1]))):
+                    return 'Fresh review needs a frozen Final, a complete saved report and an unused review path.'
+        return None
+
+    def _knowledge_read(self, reference):
+        """Only an actual read I/O failure is a mechanical Knowledge obstruction."""
+        try:
+            return self.artifacts.read(reference)
+        except WorkflowError as problem:
+            if not isinstance(problem.__cause__, OSError):
+                raise
+            raise HostOperationBlocked('KNOWLEDGE_EVIDENCE_READ', 'EVIDENCE_UNAVAILABLE',
+                'NOT_APPLIED', facts={'reference': reference,
+                                      'error_type': type(problem.__cause__).__name__}) from problem
+
+    def _check_handoff(self, node, result, state, context_ref=None, *, memory_role=None, materials=None):
         validate(result, result_schema(node, state.as_dict()))
         original_result = result
+        error = self._handoff_boundary_error(node, result, state)
+        if error:
+            raise OutputProblem(error, json.dumps(result, ensure_ascii=False), context_ref)
         if node == Node.DECISION_MEDIATION and not self._mediation_reply_matches(state, result):
             raise OutputProblem('Use the exact active mediation.handoff_ref and put the disposition inside mediation. '
                                 'Do not add a second escalation, Intent, model override, changed basis or sync.',
+                                json.dumps(result, ensure_ascii=False), context_ref)
+        if node == Node.DECISION_MEDIATION:
+            finding = self.artifacts.read_json(state.decision_handoff_ref)
+            if (finding['requested_treatment'] == 'HOST_OPERATION_RECOVERY'
+                    and result['mediation']['outcome'] not in {'SAFE_STOP', 'HARD_GATE'}):
+                if result['mediation']['outcome'] != 'RETAIN_INTERNAL' or not (result['handoff'] or '').strip():
+                    raise OutputProblem('Use RETAIN_INTERNAL with a concrete direction to Promoter for the '
+                                        'outstanding operation, or SAFE_STOP/HARD_GATE if it is unsafe.',
+                                        json.dumps(result, ensure_ascii=False), context_ref)
+                receipt = self.artifacts.read_json(finding['original_result_ref'])
+                if receipt['activity'] == Node.STAGE_KNOWLEDGE.value:
+                    try:
+                        self._knowledge_read(receipt['facts']['reference'])
+                    except HostOperationBlocked as problem:
+                        raise OutputProblem('Knowledge evidence is still unavailable; retain protection.',
+                                            json.dumps(result, ensure_ascii=False), context_ref) from problem
+                if receipt['repeated'] and receipt['activity'] != Node.STAGE_KNOWLEDGE.value:
+                    try:
+                        self.executor.checkpoint_readiness(state.as_dict(), self._verify_commit_gate(state),
+                                                           receipt['facts'])
+                    except HostOperationBlocked as problem:
+                        raise OutputProblem('The fresh Host probe still reports ' + problem.reason +
+                                            '. A matching obstruction cannot be retried without new evidence.',
+                                            json.dumps(result, ensure_ascii=False), context_ref) from problem
+            if (finding['resume_node'] in {Node.EXECUTOR_REPORT_READY.value, Node.PROMOTER_RESULT_REVIEW.value,
+                                           Node.INDEPENDENT_REVIEW.value, Node.COMMIT_AUTHORIZATION.value,
+                                           Node.EXECUTOR_LOCAL_COMMIT.value}
+                    and result['mediation']['outcome'] in {'PLANNER_ADJUSTMENT', 'FOLLOWUP_DECOMPOSITION'}
+                    and state.task_id in self._unclosed_tasks(state)):
+                reports = self._refs(state, 'REPORT_RESULT')
+                if reports and self._executor_report_eligible(state, self.artifacts.read_json(reports[-1])):
+                    raise OutputProblem('The original result review still has outstanding obligations. Use RETAIN_INTERNAL '
+                                        'to give Promoter a concrete direction at the original review. Selection can follow '
+                                        'the actual closeout. The retained review does not itself accept the Task.',
+                                        json.dumps(original_result, ensure_ascii=False), context_ref)
+            if (finding['requested_treatment'] == 'RETAIN_INTERNAL'
+                    and result['mediation']['outcome'] == 'RETAIN_INTERNAL'
+                    and (finding['prior_mediation_count'] or not (result['handoff'] or '').strip())
+                    and any((self.artifacts.read_json(ref).get('invocation') or {}).get('host_read_only_unavailable')
+                            for ref in finding['evidence_refs'] if ref in self._refs(state, 'ROLE_OUTPUT'))):
+                raise OutputProblem('Supply a new evidence-based read-only direction; do not repeat the same unavailable handoff.',
+                                    json.dumps(original_result, ensure_ascii=False), context_ref)
+            if finding['requested_treatment'] == 'HANDOFF_CORRECTION':
+                try:
+                    self._handoff_treatment(state, finding, result)
+                except HandoffTreatmentRejected as problem:
+                    raise OutputProblem(str(problem), json.dumps(result, ensure_ascii=False), context_ref) from problem
+        if (memory_role is not None and result['experiences']
+                and (not self.memory_authority or f'ROLE_MEMORY:{memory_role.value}' not in self.artifacts.targets)):
+            raise OutputProblem('No authorized long-term memory target for this role. Record NO_CHANGE or report the missing prerequisite.',
                                 json.dumps(result, ensure_ascii=False), context_ref)
         if node == Node.OWNER_SUMMARY and result['action'] == Action.SUMMARY_READY and self.grant().open_ended:
             completion = result['completion']
@@ -1861,12 +2126,20 @@ class WorkflowEngine:
                 raise OutputProblem('Open Phase closeout requires a stated overall goal status consistent '
                                     'with the current issue ledger.',
                                     json.dumps(original_result, ensure_ascii=False), context_ref)
+        intent = result['intent']
+        if (result['action'] == Action.TASK_INTENT_READY and intent is None
+                or intent is not None and materials is not None and not self._intent_refs_match(intent, materials)):
+            raise OutputProblem('Intent needs supplied formal references and an actual authority anchor. '
+                                'Use exact pinned artifact references and existing authority keys. '
+                                'Temporary Host guidance such as HOST_CALLER_ROOT_TASK is never an Intent reference.',
+                                json.dumps(original_result, ensure_ascii=False), context_ref)
         if node == Node.TASK_SELECTION and result['action'] == Action.TASK_INTENT_READY:
             verification = getattr(self, 'caller_verification', None)
-            if verification is not None and result['intent'] and not verification.selection_input_matches(result['intent']):
+            if verification is not None and not verification.selection_input_matches(intent):
                 raise OutputProblem(
-                    'Caller root Intent requires exactly the ordered scope paths and required originals in '
-                    'HOST_CALLER_ROOT_TASK. Put research instructions, risks and limits in prose fields.',
+                    'The root Task requires the exact ordered scope and required originals in HOST_CALLER_ROOT_TASK. '
+                    'Later normal Tasks use a nonempty subset of stage_task_scope with the required origins. '
+                    'Each scope entry is one literal relative file path. Remove sentences and other prose from scope.',
                     json.dumps(original_result, ensure_ascii=False), context_ref)
         if (node == Node.STAGE_ISSUE_TRIAGE and any(
                 row['disposition'] == 'PROMOTE_TO_MAJOR_PHASE' for row in result['triage'])):
@@ -1889,10 +2162,15 @@ class WorkflowEngine:
             result = {**result, 'artifacts': [{'kind': 'DECISION', 'content': json.dumps(receipt, ensure_ascii=False)}]}
         if node == Node.STAGE_KNOWLEDGE and result['action'] == Action.KNOWLEDGE_READY and result['knowledge']:
             knowledge = result['knowledge']
-            bound = {key: value for key, value in self._knowledge_binding(state).items() if knowledge[key] is None}
-            if bound:
-                # Explicit conflicts still take the existing correction path.
-                result = {**result, 'knowledge': {**knowledge, **bound}}
+            try:
+                chain = []
+                for item in knowledge['chain']:
+                    facts = knowledge_task_identity(state, item['task_id'])
+                    chain.append({**item, **{key: value for key, value in facts.items() if item[key] is None}})
+                bound = {key: value for key, value in self._knowledge_binding(state).items() if knowledge[key] is None}
+                result = {**result, 'knowledge': {**knowledge, **bound, 'chain': chain}}
+            except KnowledgeOutputError as problem:
+                raise OutputProblem(str(problem), json.dumps(original_result, ensure_ascii=False), context_ref) from problem
         required = REQUIRED_ARTIFACT.get(node)
         if (required and result['action'] not in {Action.HUMAN_REQUIRED, Action.OWNER_REQUIRED, Action.REQUEST_PROMOTER_ARBITRATION}
                 and sum(a['kind'] == required for a in result['artifacts']) != 1):
@@ -1902,13 +2180,17 @@ class WorkflowEngine:
             try:
                 if not result['knowledge'] or not result['evidence'] or not all(result['evidence'].values()):
                     raise KnowledgeOutputError('Decision must judge actual substantive Knowledge adequate')
-                render_knowledge(result['knowledge'], state, self.artifacts.read,
+                render_knowledge(result['knowledge'], state, self._knowledge_read,
                                  predecessor_refs=self._predecessor_materials(state))
             except KnowledgeOutputError as problem:
                 raise OutputProblem(str(problem), json.dumps(original_result, ensure_ascii=False), context_ref) from problem
         escalation = result.get('escalation')
         if escalation:
-            expected = (TABLE[node][0].value, node.value, state.stage_id, state.task_id)
+            if escalation['requested_treatment'] == 'HANDOFF_CORRECTION':
+                raise OutputProblem('HANDOFF_CORRECTION is reserved for a rejection observed by the Host.',
+                                    json.dumps(original_result, ensure_ascii=False), context_ref)
+            actor = memory_role or TABLE[node][0]
+            expected = (actor.value, node.value, state.stage_id, state.task_id)
             identity_fields = ('origin_role', 'origin_activity', 'stage_id', 'task_id')
             if tuple(escalation[key] for key in identity_fields) != expected:
                 raise OutputProblem(f'Escalation identity must match the actual role, activity, Stage and Task: {expected!r}',
@@ -1923,15 +2205,16 @@ class WorkflowEngine:
 
         return result
 
-    def _output_escalation(self, state, node, reason, context_ref, *, treatment='REPORT_CORRECTION', metadata=None):
+    def _output_escalation(self, state, node, reason, context_ref, *, treatment='REPORT_CORRECTION',
+                           metadata=None, evidence_refs=None, actor=None):
         from loommode.roles.contracts import empty_result
         result = empty_result(Action.HUMAN_REQUIRED, reason)
-        result['escalation'] = {'origin_role': TABLE[node][0].value, 'origin_activity': node.value,
+        result['escalation'] = {'origin_role': (actor or TABLE[node][0]).value, 'origin_activity': node.value,
             'stage_id': state.stage_id, 'task_id': state.task_id, 'category': 'INTERNAL_FINDING',
-            'reason': reason, 'evidence_refs': (self._refs(state, 'ROLE_OUTPUT')[-2:]
-                                                if node == Node.TASK_SELECTION else self._refs(state, 'ROLE_OUTPUT')[:]),
+            'reason': reason, 'evidence_refs': (self._refs(state, 'ROLE_OUTPUT')[:] if evidence_refs is None
+                                                else evidence_refs),
             'requested_treatment': treatment}
-        return self._record_output(state, node, Invocation(result, context_ref, metadata=metadata))
+        return self._record_output(state, node, Invocation(result, context_ref, metadata=metadata), rejected=True)
 
     def _resolved_output(self, state, node):
         refs = self._refs(state, 'DECISION_RESOLVED_OUTPUT')
@@ -1946,6 +2229,42 @@ class WorkflowEngine:
         return (bool(judgment) and judgment['handoff_ref'] == state.decision_handoff_ref
                 and not any(result[key] for key in ('escalation', 'intent', 'model_override', 'new_basis',
                                                      'repair_from_review', 'sync')))
+
+    def _handoff_treatment(self, state, finding, result):
+        # Select an alternate route. A bare return to the rejected handoff
+        # would repeat the same work without any accepted new evidence.
+        outcome = result['mediation']['outcome']
+        origin = Node(finding['resume_node'])
+        if outcome in {'HARD_GATE', 'SAFE_STOP'} and result['mediation']['notice']:
+            return None
+        if finding['category'] not in HARD_GATE_CATEGORIES:
+            if (origin in {Node.TASK_SELECTION, Node.STAGE_PLANNING, Node.ROLE_MEMORY_CONSOLIDATION}
+                    and outcome in {'RETAIN_INTERNAL', 'PLANNER_ADJUSTMENT'}
+                    and (result['handoff'] or '').strip() and not result['mediation']['notice']
+                    and finding['prior_mediation_count'] == 0):
+                return None  # The Planner receives a distinct Decision direction for this basis.
+            if (origin not in {Node.TASK_SELECTION, Node.ROLE_MEMORY_CONSOLIDATION}
+                    and outcome == 'FOLLOWUP_DECOMPOSITION' and (result['handoff'] or '').strip()
+                    and not result['mediation']['notice'] and state.stage_plan_decision_ref
+                    and self.grant().scope != 'TASK' and not self._unclosed_tasks(state)):
+                return None
+            if (outcome == 'RETAIN_INTERNAL' and finding['origin_role'] == Role.DECISION.value
+                    and origin != Node.DECISION_MEDIATION and (result['handoff'] or '').strip()):
+                from loommode.roles.contracts import parse_result
+                try:
+                    resolved = parse_result(result['handoff'], origin, state.as_dict())
+                except WorkflowError as problem:
+                    raise HandoffTreatmentRejected('Supply one exact, schema-valid result for the originating Decision activity.') from problem
+                try:
+                    resolved = self._check_handoff(origin, resolved, state,
+                        memory_role=Role.DECISION if origin == Node.ROLE_MEMORY_CONSOLIDATION else None)
+                except OutputProblem as problem:
+                    raise HandoffTreatmentRejected(str(problem)) from problem
+                if not resolved['escalation']:
+                    return resolved
+        raise HandoffTreatmentRejected('Choose an authorized follow-up with a concrete Promoter direction, '
+            'a validated result for the original Decision activity, or a justified safe stop with notice. '
+            'Do not replay the failed activity or displace an unclosed Task.')
 
     def _mediate(self, state, result):
         if not self._mediation_reply_matches(state, result):
@@ -1968,6 +2287,34 @@ class WorkflowEngine:
             self.executor.suspend()
             return Node.HUMAN_BLOCK
         origin = Node(finding['resume_node'])
+        if finding['requested_treatment'] == 'HOST_OPERATION_RECOVERY':
+            if outcome != 'RETAIN_INTERNAL' or finding['category'] != 'INTERNAL_FINDING':
+                raise WorkflowError('Host operation recovery requires a retained, known-effect obligation')
+            receipt = self.artifacts.read_json(finding['original_result_ref'])
+            if receipt['activity'] != origin.value or receipt['effects'] != 'NOT_APPLIED':
+                raise WorkflowError('Host operation recovery binding/effects mismatch')
+            if origin == Node.STAGE_KNOWLEDGE:
+                if (receipt['stage_id'] != state.stage_id
+                        or receipt['stage_plan_ref'] != state.stage_plan_ref
+                        or receipt['stage_acceptance_ref'] != state.stage_acceptance_ref
+                        or receipt['checkpoint_refs'] != state.task_checkpoint_refs
+                        or receipt['acceptance_ref'] != state.acceptance_ref
+                        or receipt['report_ref'] != state.latest_execution_report_ref):
+                    raise WorkflowError('Knowledge recovery provenance or obligations changed')
+                return origin
+            return Node.PROMOTER_RESULT_REVIEW
+        if finding['requested_treatment'] == 'HANDOFF_CORRECTION':
+            resolved = self._handoff_treatment(state, finding, result)
+            if resolved is not None:
+                ref = self._save_artifact(state, 'DECISION', json.dumps({'origin': 'DECISION_INTERPRETED_OUTPUT',
+                    'activity': origin.value, 'task_id': state.task_id, 'handoff_ref': state.decision_handoff_ref,
+                    'context_ref': self.artifacts.read_json(self._refs(state, 'ROLE_OUTPUT')[-1])['context_ref'],
+                    'result': resolved}, ensure_ascii=False))
+                state.artifact_refs.setdefault('DECISION_RESOLVED_OUTPUT', []).append(ref)
+                return origin
+            if outcome in {'RETAIN_INTERNAL', 'PLANNER_ADJUSTMENT'}:
+                return origin
+            return Node.TASK_SELECTION
         if finding['requested_treatment'] == 'REPORT_CORRECTION' and outcome == 'RETAIN_INTERNAL':
             if origin not in {Node.EXECUTOR_IMPLEMENT, Node.INDEPENDENT_REVIEW, Node.PROMOTER_RESULT_REVIEW}:
                 raise WorkflowError('Decision cannot interpret side-effecting control results')
@@ -1990,6 +2337,16 @@ class WorkflowEngine:
             return origin
         if finding['requested_treatment'] == 'REPORT_CORRECTION' and outcome != 'SAME_TASK_REPAIR':
             raise WorkflowError('report correction needs interpreted output or safe stop; execution replay is forbidden')
+        if origin == Node.EXECUTOR_IMPLEMENT and outcome in {
+                'FOLLOWUP_DECOMPOSITION', 'PLANNER_ADJUSTMENT', 'RETAIN_INTERNAL'}:
+            reports = self._refs(state, 'REPORT_RESULT')
+            if reports and state.latest_execution_report_ref and state.task_id in self._unclosed_tasks(state):
+                report = self.artifacts.read_json(reports[-1])
+                if report.get('action') == Action.REPORT_READY.value and self._executor_report_eligible(state, report):
+                    if outcome == 'FOLLOWUP_DECOMPOSITION' and (
+                            self.grant().scope == 'TASK' or not (result['handoff'] or '').strip() or judgment['notice']):
+                        raise WorkflowError('Deferred follow-up needs an authorized scope and a Promoter direction')
+                    return Node.PROMOTER_RESULT_REVIEW
         if outcome == 'REGISTER_ISSUE' and not result['issues']:
             raise WorkflowError('issue disposition requires a current typed issue update')
         if origin in WINDOW_NODES:
@@ -2023,8 +2380,9 @@ class WorkflowEngine:
             if not state.latest_execution_report_ref or state.task_id in state.task_checkpoint_refs:
                 raise WorkflowError('same-task repair cannot replay an accepted or reportless Task')
             totals = self._allowance_totals(state)
-            if (totals['repair'] >= totals['capacity']['repair']
-                    or totals['treatment'] and totals['capacity']['repair'] == 1):
+            if (totals['capacity']['repair'] is not None
+                    and (totals['repair'] >= totals['capacity']['repair']
+                         or totals['treatment'] and totals['capacity']['repair'] == 1)):
                 raise WorkflowError('Decision mediation cannot replenish exhausted repair budget')
             return Node.PROMOTER_RESULT_REVIEW
         if outcome == 'FRESH_REACCEPTANCE':
@@ -2106,8 +2464,8 @@ class WorkflowEngine:
                 raise WorkflowError('selected scope has an uncheckpointed closure-required Task')
             if completion['accepted_task_ids'] != accepted_members or completion['checkpoint_refs'] != [state.task_checkpoint_refs[task] for task in accepted_members]:
                 raise WorkflowError("scope completion lacks actual accepted checkpoint chain")
-            if not completion['residuals'] or not completion['remaining_stage_work'] or not accepted_members:
-                raise WorkflowError("scope completion requires residual/remaining Stage assessment")
+            if not accepted_members:
+                raise WorkflowError('scope completion requires at least one accepted checkpoint')
             if grant.scope == 'EXPLICIT_BOUNDED_SCOPE' and set(accepted_members) != set(grant.task_ids):
                 raise WorkflowError("bounded scope has declared remaining Task membership")
             for ref in completion['checkpoint_refs']:
@@ -2147,7 +2505,7 @@ class WorkflowEngine:
                     and state.stage_issues[row['issue_id']]['status']!='RESOLVED' for row in state.issue_triage)):
             raise WorkflowError('unresolved must-fix requires Planner-selected repair before Stage close')
         if node == Node.STAGE_KNOWLEDGE and action == Action.KNOWLEDGE_READY:
-            content = render_knowledge(result['knowledge'], state, self.artifacts.read,
+            content = render_knowledge(result['knowledge'], state, self._knowledge_read,
                                  predecessor_refs=self._predecessor_materials(state))
             state.stage_knowledge_ref = self._save_artifact(state, 'STAGE_KNOWLEDGE', content)
         if node == Node.OWNER_SUMMARY and action == Action.SUMMARY_READY:
@@ -2232,7 +2590,7 @@ class WorkflowEngine:
                         self._consume_allowance(state, 'treatment', result)
                     entry["decision_treatment_used"] = state.decision_treatment_used = True
         if next_node == Node.DECISION_RE_REVIEW:
-            if state.decision_re_review_used:
+            if state.decision_re_review_used and self._allowance_totals(state)['capacity']['decision_flow'] is not None:
                 return self._host_escalation(state, node, 'TRUE_UNRESOLVED_BLOCKER', 'Finite Decision re-review already used.')
             state.decision_re_review_used = True
         if action == Action.REQUEST_INDEPENDENT_REVIEW:
@@ -2257,10 +2615,12 @@ class WorkflowEngine:
             if not self._executor_report_eligible(state, report):
                 raise WorkflowError("failed/incomplete Executor report cannot pass commit gate")
         if action == Action.DECISION_ACCEPTED and state.formal_constraint_ref:
-            if state.decision_treatment_used:
-                raise WorkflowError("Decision treatment requires a new Promoter task identity before another Final")
-            if state.normal_repair_used:
-                return self._host_escalation(state, node, 'TRUE_UNRESOLVED_BLOCKER', 'Unchanged Final cannot reset the repair allowance.')
+            if state.decision_treatment_used or state.normal_repair_used:
+                next_node = self._host_escalation(state, node, 'INTERNAL_FINDING',
+                    'Unchanged Final cannot authorize another implementation. Keep confirmed effects and review or '
+                    'organize the remaining work through the ordinary Task lane.')
+                self._route_escalation['requested_treatment'] = 'FOLLOWUP_DECOMPOSITION'
+                return next_node
             # Direction under unchanged Final, not a new retry budget or contract rewrite.
             next_node = Node.EXECUTOR_IMPLEMENT
         if action == Action.DECISION_ACCEPTED and not state.normal_repair_used and not state.decision_treatment_used:
@@ -2309,6 +2669,68 @@ class WorkflowEngine:
             raise WorkflowError("Decision must provide a natural-language Owner summary")
         return next_node
 
+    def _checkpoint_recovery_review(self, state: WorkflowState) -> bool:
+        return (state.last_completed_activity == Node.DECISION_MEDIATION.value
+                and state.decision_handoff_ref is not None
+                and self.artifacts.read_json(state.decision_handoff_ref)['requested_treatment']
+                == 'HOST_OPERATION_RECOVERY')
+
+    def _checkpoint_obstruction(self, state: WorkflowState) -> dict[str, Any] | None:
+        for ref in reversed(self._refs(state, 'HOST_OPERATION_BLOCK')):
+            record = self.artifacts.read_json(ref)
+            if record['task_id'] == state.task_id and record['acceptance_ref'] == state.acceptance_ref:
+                return record
+        return None
+
+    def _block_host_operation(self, state, node, problem):
+        knowledge = node == Node.STAGE_KNOWLEDGE
+        if knowledge:
+            if not state.stage_plan_ref or not state.stage_acceptance_ref:
+                raise WorkflowError('Knowledge obstruction lacks admitted provenance')
+        elif node not in {Node.COMMIT_AUTHORIZATION, Node.EXECUTOR_LOCAL_COMMIT} or not state.acceptance_ref:
+            raise WorkflowError('Host operation obstruction outside its accepted boundary')
+        self.executor.suspend()
+        known = (node == Node.COMMIT_AUTHORIZATION or knowledge
+                 and problem.operation == 'KNOWLEDGE_EVIDENCE_READ'
+                 and problem.facts.get('reference') in knowledge_evidence_refs(state)) and problem.effects == 'NOT_APPLIED'
+        previous = self._checkpoint_obstruction(state)
+        if knowledge:
+            previous = next((record for ref in reversed(self._refs(state, 'HOST_OPERATION_BLOCK'))
+                if (record := self.artifacts.read_json(ref))['activity'] == node.value), None)
+        record = {'origin': 'HOST_OPERATION_BLOCK', 'operation': problem.operation,
+                  'activity': node.value, 'task_id': state.task_id, 'reason': problem.reason,
+                  'effects': 'NOT_APPLIED' if known else 'UNCONFIRMED', 'facts': problem.facts,
+                  'acceptance_ref': state.acceptance_ref, 'report_ref': state.latest_execution_report_ref,
+                  'repeated': bool(previous and previous['activity'] == node.value
+                                   and previous['operation'] == problem.operation
+                                   and previous['reason'] == problem.reason and previous['facts'] == problem.facts)}
+        if knowledge:
+            outputs = self._refs(state, 'ROLE_OUTPUT')
+            if not outputs or self.artifacts.read_json(outputs[-1]).get('activity') != node.value:
+                raise WorkflowError('Knowledge obstruction lacks the admitted original output')
+            record.update(knowledge_output_ref=outputs[-1], stage_id=state.stage_id, stage_plan_ref=state.stage_plan_ref,
+                          stage_acceptance_ref=state.stage_acceptance_ref,
+                          checkpoint_refs=dict(state.task_checkpoint_refs))
+        actor = Role.DECISION if knowledge else Role.EXECUTOR
+        # The new receipt pins Knowledge provenance even when that source remains unreadable.
+        evidence = [] if knowledge else [state.acceptance_ref, state.latest_execution_report_ref]
+        ref = self._save_artifact(state, 'DECISION', json.dumps(record, ensure_ascii=False))
+        state.artifact_refs.setdefault('HOST_OPERATION_BLOCK', []).append(ref)
+        self._prepare_mediation(state, node, actor, ref, {
+            'origin_role': actor.value, 'origin_activity': node.value,
+            'stage_id': state.stage_id, 'task_id': state.task_id,
+            'category': 'INTERNAL_FINDING' if known else 'TRUE_UNRESOLVED_BLOCKER',
+            'reason': problem.reason, 'evidence_refs': evidence,
+            'requested_treatment': 'HOST_OPERATION_RECOVERY'})
+        state.last_result = {'activity': node.value, 'action': 'HOST_OPERATION_BLOCKED',
+                             'explanation': problem.reason, 'effects': record['effects'], 'result_ref': ref}
+        state.last_completed_activity = None
+        state.in_flight_activity = None  # Worker returned; the receipt separately fences uncertain effects.
+        self._move(state, Node.DECISION_MEDIATION)
+        self.store.save(state)
+        self.state = state
+        return state
+
     def step(self, *, owner_request_refs: tuple[str, ...] = ()) -> WorkflowState:
         self._history_receipts(self.state)
         if self._busy:
@@ -2354,6 +2776,12 @@ class WorkflowEngine:
                 self._move(working, Node.PROMOTER_RESULT_REVIEW)
             elif node == Node.COMMIT_AUTHORIZATION:
                 binding = self._verify_commit_gate(working)
+                probe = getattr(self.executor, 'checkpoint_readiness', None)
+                previous = self._checkpoint_obstruction(working)
+                if previous and previous['effects'] != 'NOT_APPLIED':
+                    raise WorkflowError('Unconfirmed checkpoint effects prohibit another write')
+                if probe:
+                    probe(working.as_dict(), binding, previous['facts'] if previous else None)
                 self.executor.authorize_commit({**working.as_dict(), "host_checkpoint_binding": binding})
                 self._move(working, Node.EXECUTOR_LOCAL_COMMIT)
             elif node == Node.TASK_COMPLETE:
@@ -2459,22 +2887,28 @@ class WorkflowEngine:
                         for field in ('stage_acceptance_ref', 'stage_closeout_ref', 'stage_knowledge_ref'):
                             call_state[field] = None
                     failure_stage='handoff'
-                    invocation = self._invoke_handoff(working, node, call_state, materials, override)
+                    try:
+                        invocation = self._invoke_handoff(working, node, call_state, materials, override)
+                    except MediationOutputRejected as rejection:
+                        self.executor.suspend()
+                        reason = 'No valid internal mediation judgment; original finding retained for inspection.'
+                        working.in_flight_activity = None
+                        working.last_result = {'activity': node.value, 'explanation': reason,
+                                               'result_ref': rejection.args[0]}
+                        self._move(working, Node.HUMAN_BLOCK, reason)
+                        self.store.save(working)
+                        self.state = working
+                        return working
                     failure_stage='parser_schema'
                     result = invocation.result
                     validate(result, result_schema(node, working.as_dict()))
-                    if result["sync"] and node != Node.STAGE_CLOSE_SYNC:
-                        raise WorkflowError("sync directives outside Stage close")
                     required = REQUIRED_ARTIFACT.get(node)
                     if Action(result["action"]) not in {Action.HUMAN_REQUIRED, Action.REQUEST_PROMOTER_ARBITRATION, Action.OWNER_REQUIRED}:
                         if required and sum(a["kind"] == required for a in result["artifacts"]) != 1:
                             raise WorkflowError(f"{node.value} requires exactly one {required}")
-                    allowed_kinds = set(allowed_artifact_kinds(node))
-                    if any(a["kind"] not in allowed_kinds for a in result["artifacts"]):
-                        raise WorkflowError("artifact kind is not authorized for this activity")
-                    if result['issues'] and node in {Node.STAGE_ISSUE_TRIAGE, Node.STAGE_MACHINE_CLOSE,
-                            Node.STAGE_CLOSE_SYNC, Node.STAGE_KNOWLEDGE, Node.OWNER_SUMMARY}:
-                        raise WorkflowError('new close findings must be registered before fresh acceptance/triage')
+                    error = self._handoff_boundary_error(node, result, working)
+                    if error:
+                        raise WorkflowError(error)
                     self._route_escalation = None
                     failure_stage='route'
                     next_node = self._guard_route(working, node, result, owner_request_refs)
@@ -2488,7 +2922,9 @@ class WorkflowEngine:
                         if any(c["role"] != actor.value for c in result["experiences"]):
                             raise WorkflowError("experience candidates must belong to producing role")
                         self._save_artifact(working, "ROLE_EXPERIENCE", json.dumps(result["experiences"], ensure_ascii=False))
-                    receipt_kind = "ACCEPTANCE" if result["action"] == Action.TASK_ACCEPTED.value else "DECISION"
+                    new_acceptance = (result["action"] == Action.TASK_ACCEPTED.value
+                                      and not self._checkpoint_recovery_review(working))
+                    receipt_kind = "ACCEPTANCE" if new_acceptance else "DECISION"
                     receipt_ref = self._save_artifact(working, receipt_kind, json.dumps(result, ensure_ascii=False))
                     if node == Node.STAGE_CLOSE_SYNC and result['action'] == Action.SYNC_READY.value and next_node != Node.DECISION_MEDIATION:
                         working.artifact_refs.setdefault('SYNC_RESULT', []).append(receipt_ref)
@@ -2527,7 +2963,7 @@ class WorkflowEngine:
                         working.artifact_refs.setdefault('DECISION_NOTICE', []).append(receipt_ref)
                     if node == Node.EXECUTOR_IMPLEMENT:
                         self._bind_report_result(working, receipt_ref, invocation)
-                    if result["action"] == Action.TASK_ACCEPTED.value:
+                    if new_acceptance:
                         working.acceptance_ref = receipt_ref
                     if actor == Role.EXECUTOR:
                         if node in FRESH_NODES:
@@ -2569,6 +3005,8 @@ class WorkflowEngine:
             failure_stage='state'
             self.store.save(working)
             self.state = working
+        except HostOperationBlocked as problem:
+            return self._block_host_operation(working, node, problem)
         except Exception as exc:
             if (isinstance(exc, ScopeRejected) and not implementation_dispatched
                     and self.state.artifact_refs.get('HOST_ALLOWANCE_CONSUMPTION', []) == before.artifact_refs.get('HOST_ALLOWANCE_CONSUMPTION', [])):
@@ -2672,10 +3110,13 @@ class WorkflowEngine:
                 if isinstance(value, list):
                     candidates.extend(c for c in value if c["role"] == role.value)
             known_refs = set(self.authority) | {ref for refs in state.artifact_refs.values() for ref in refs}
+            memory_target = self.memory_authority is not None and f"ROLE_MEMORY:{role.value}" in self.artifacts.targets
             role_materials = {**materials, "HOST_EXPERIENCE_CANDIDATES": json.dumps(candidates, ensure_ascii=False),
-                              "HOST_FORMAL_SOURCE_REFS": json.dumps(sorted(known_refs), ensure_ascii=False)}
+                              "HOST_FORMAL_SOURCE_REFS": json.dumps(sorted(known_refs), ensure_ascii=False),
+                              "HOST_ROLE_MEMORY_WRITE_CONFIGURED": json.dumps(memory_target)}
             override = self._take_override(state, Node.ROLE_MEMORY_CONSOLIDATION) if role == Role.PROMOTER else None
-            invocation = self.roles.invoke(role, Node.ROLE_MEMORY_CONSOLIDATION, state.as_dict(), role_materials, override)
+            invocation = self._invoke_handoff(state, Node.ROLE_MEMORY_CONSOLIDATION, state.as_dict(),
+                                              role_materials, override, memory_role=role)
             result = invocation.result
             validate(result, result_schema(Node.ROLE_MEMORY_CONSOLIDATION))
             # A role call may expose a changed binding even when it requests NO_CHANGE.
@@ -3027,6 +3468,10 @@ class WorkflowEngine:
                    Node.RECOVERY_REQUIRED: {"RESOLVE_HUMAN_BLOCK", "REQUEST_SAME_TASK_REPAIR"}}
         if event not in allowed.get(node, set()):
             raise WorkflowError("Owner event is invalid at this node")
+        if event in {'RESOLVE_HUMAN_BLOCK', 'REQUEST_SAME_TASK_REPAIR'}:
+            obstruction = self._checkpoint_obstruction(self.state)
+            if obstruction and obstruction['effects'] != 'NOT_APPLIED':
+                raise WorkflowError('A new direction cannot clear unconfirmed checkpoint effects')
         repair_authority = (self.validate_same_task_repair_request(direction=direction, evidence_refs=evidence_refs)
                             if event == 'REQUEST_SAME_TASK_REPAIR' else None)
         state = copy.deepcopy(self.state)

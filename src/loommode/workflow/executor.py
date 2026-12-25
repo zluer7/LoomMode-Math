@@ -10,13 +10,13 @@ from loommode.codex.context import ContextPurpose, ResourceState
 from loommode.roles.contracts import empty_result, parse_result, result_schema, validate, INTENT_SCHEMA
 from loommode.roles.prompts import build_prompt
 from loommode.tools.filesystem import BoundedFileSystem
-from loommode.roles.runtime import Invocation, ModelProfiles, run_handoff
+from loommode.roles.runtime import Invocation, ModelProfiles, CodexHandoffRuntime, run_handoff
 from loommode.roles.api_review import API_FRESH_REVIEW, API_FRESH_CORRECTION
 from loommode.tools.runtime import ToolPolicy, ToolProfile, ToolPhase
 from .errors import WorkflowError, OutputProblem
 from .transitions import FRESH_NODES, Node, Role, TABLE
 from .implementation import (ImplementationConfig, ImplementationRequest, ManagedCodexBackend,
-                             MANAGED_CODEX_CLI)
+                             CODEX_APP_SERVER, MANAGED_CODEX_CLI)
 
 
 class ExecutorRuntime:
@@ -31,6 +31,7 @@ class ExecutorRuntime:
             raise WorkflowError("Executor stage policy requires bounded development")
         self.objective_review_materials = objective_review_materials
         self.adapter, self.stage_policy, self.task_policies, self.profiles = adapter, stage_policy, task_policies, profiles
+        self.runtime = CodexHandoffRuntime(adapter)
         self.main_context: str | None = None
         self.native_admission = None
         self.policy_provider = task_policy_provider
@@ -48,6 +49,7 @@ class ExecutorRuntime:
         # Pinned only by actual invocation, never by repeatable preflight.
         self.task_requests: dict[str, ImplementationRequest] = {}
         self.task_profiles: dict[str, tuple[str, str]] = {}
+        self.task_runtimes = {}
         self.report_profiles = {}
         self._synthetic_cli_fixture = None
         self._managed_session = None
@@ -75,7 +77,7 @@ class ExecutorRuntime:
         value = {'origin': 'HOST_EXECUTOR_CAPABILITIES', 'project': state['project'],
             'stage_id': state['stage_id'], 'task_id': task_id,
             'source': 'CURRENT_HOST_CONFIGURATION_NOT_EXECUTION_OR_AUTHORIZATION',
-            'backend': config.backend,
+            'backend': (self.runtime.runtime_name if config.backend == CODEX_APP_SERVER else config.backend),
             'development_mode': ('native workspace-write' if shell else
                                  'managed CLI' if config.backend == MANAGED_CODEX_CLI else
                                  'bounded Host file tools' if native else 'legacy bounded Host tools'),
@@ -101,7 +103,7 @@ class ExecutorRuntime:
                 if policy.verification_checkpoint is not None else
                 'Each loommode_replace_file call replaces one exact occurrence in a current authorized '
                 'writable path. Parse returned tool JSON text before using the text field; read large files by next_offset. Use several exact edits for a large change. Preflight NOT_APPLIED feedback allows correction or a legal alternative. For UNCONFIRMED effects use authorized read-only inspection and do not repeat the action. Task obligations and limits come from the original Final and Host policy. '
-                'Native Codex tools remain read-only.')
+                'Only the explicitly advertised Host tools grant write access.')
         previous = self._capability_snapshots.setdefault(task_id, copy.deepcopy(value))
         if previous != value:
             raise WorkflowError('Host Executor capabilities changed after Constraint input')
@@ -208,8 +210,9 @@ class ExecutorRuntime:
         return bool(request and request.config.backend == MANAGED_CODEX_CLI)
 
     def cancel_active(self, *, cancel_adapter=True):
-        if cancel_adapter:
-            self.adapter.cancel_active()
+        if cancel_adapter or type(self.runtime) is not CodexHandoffRuntime:
+            cancel = getattr(self.runtime, 'cancel_active', None)
+            (cancel if callable(cancel) else self.adapter.cancel_active)()
         self.managed_backend.cancel()
 
     def managed_test_evidence(self, task_id):
@@ -275,10 +278,8 @@ class ExecutorRuntime:
         if self.model_router and self.model_router.driver.owns(thread_id):
             self.model_router.driver.release(thread_id, reason)
             return
-        release = getattr(self.adapter, "release_context", None)
-        if release:
-            self._protect(thread_id, None)
-            release(thread_id, reason=reason)
+        self._protect(thread_id, None)
+        return self.runtime.release(thread_id, reason)
 
     def after_durable(self, node: Node, state: dict[str, Any]) -> None:
         """Invoked outside Engine rollback handling after formal State save."""
@@ -312,6 +313,7 @@ class ExecutorRuntime:
         self.implementation_binding = None
         self.task_requests.pop(task_id, None)
         self.task_profiles.pop(task_id, None)
+        self.task_runtimes.pop(task_id, None)
         self._native_test_receipts.pop(task_id, None)
         self._execution_evidence.pop(task_id, None)
         self._capability_snapshots.pop(task_id, None)
@@ -408,6 +410,16 @@ class ExecutorRuntime:
             self.adapter.authorize_commit(self.main_context, **arguments)
         self.checkpoint_binding = state.get("host_checkpoint_binding")
 
+    def checkpoint_readiness(self, state: dict[str, Any], binding: dict[str, Any], previous=None) -> None:
+        policy = self._task_policy(state["task_id"])
+        if not policy.stageable_paths or policy.verification_checkpoint is not None:
+            return
+        target = self._managed_proofs.get(self.main_context)
+        if target is None and self.main_context and getattr(self.adapter, "native_workspace_development", False):
+            target = self.adapter.task_proof(self.main_context)
+        if target is not None:
+            target.checkpoint_readiness(list(policy.stageable_paths), binding, previous)
+
     def verify_no_dev_change(self, evidence: dict[str, Any], binding: dict[str, Any]) -> None:
         if (not self.main_context or binding["host_context_ref"] != self.main_context
                 or self.task_start_contexts.get(binding["task_id"]) != self.main_context):
@@ -433,8 +445,14 @@ class ExecutorRuntime:
 
     def _prepare(self, node: Node, state: dict[str, Any], materials: dict[str, str],
                  override: dict[str, Any] | None = None):
+        pinned_runtime = self.task_runtimes.get(state.get('task_id'))
+        if pinned_runtime is not None and pinned_runtime is not self.runtime:
+            raise WorkflowError('current Task runtime changed; no dispatch or replay')
         if node not in TABLE or TABLE[node][0] != Role.EXECUTOR:
             raise WorkflowError('Executor is not authorized for this activity')
+        if (node == Node.EXECUTOR_IMPLEMENT and self.native_admission is not None
+                and type(self.runtime) is not CodexHandoffRuntime):
+            raise WorkflowError('native admission is bound to the existing Codex runtime')
         fresh = node in FRESH_NODES
         if node == Node.INDEPENDENT_REVIEW:
             task = self._task_policy(state.get('task_id'))
@@ -492,7 +510,7 @@ class ExecutorRuntime:
             model, effort = (None, None) if native_commit else self.profiles.resolve(node, override)
         if node == Node.EXECUTOR_LOCAL_COMMIT and not self.main_context:
             raise WorkflowError('checkpoint requires actual current development context')
-        check = getattr(self.adapter, 'preflight_context', None)
+        check = self.runtime.preflight_context
         if check:
             check(workspace=policy.workspace, model=model, reasoning_effort=effort,
                   purpose=ContextPurpose.FRESH_REVIEW if fresh else ContextPurpose.DEVELOPMENT,
@@ -558,6 +576,7 @@ class ExecutorRuntime:
                 return invocation
             self.task_requests.setdefault(state['task_id'], request)
             self.task_profiles.setdefault(state['task_id'], base_profile)
+            self.task_runtimes.setdefault(state['task_id'], self.runtime)
         native = getattr(self.adapter, "native_workspace_development", False)
         if node == Node.EXECUTOR_LOCAL_COMMIT and self.main_context in self._managed_proofs:
             if len(policy.commit_messages) != 1:
@@ -589,7 +608,7 @@ class ExecutorRuntime:
             if self.latest_review:
                 self._release(self.latest_review, "EXPLICIT_FRESH_REVIEW_SUPERSEDES_PRIOR_REVIEW")
                 self.latest_review, self.review_has_report = None, False
-            context = self.adapter.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
+            context = self.runtime.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
                                                  purpose=ContextPurpose.FRESH_REVIEW, tool_policy=policy,
                                                  activity_metadata={"stage": state["stage_id"], "activity": node.value})
             thread_id = self.latest_review = context.thread_id
@@ -605,7 +624,7 @@ class ExecutorRuntime:
         else:
             had_context = self.main_context is not None
             if not self.main_context:
-                context = self.adapter.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
+                context = self.runtime.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
                                                      purpose=ContextPurpose.DEVELOPMENT, tool_policy=self.stage_policy,
                                                      task_policy=policy, task_binding=binding,
                                                      activity_metadata={"stage": state["stage_id"], "role": "Executor"})
@@ -614,7 +633,7 @@ class ExecutorRuntime:
                 if node == Node.EXECUTOR_IMPLEMENT:
                     # Replace prior Task capabilities before resume validates them.
                     self.adapter.configure_task(self.main_context, policy, task_binding=binding)
-                self.adapter.resume_context(thread_id=self.main_context, workspace=policy.workspace,
+                self.runtime.resume_context(thread_id=self.main_context, workspace=policy.workspace,
                                             tool_profile=ToolProfile.BOUNDED_DEVELOPMENT)
             thread_id = self.main_context
             if node == Node.EXECUTOR_IMPLEMENT:
@@ -656,7 +675,8 @@ class ExecutorRuntime:
                     raise
             if node == Node.EXECUTOR_IMPLEMENT:
                 self._native_test_receipts.pop(state['task_id'], None)
-            reply = run_handoff(self.adapter, node=node, state=state, thread_id=thread_id,
+            reply = run_handoff(self.adapter, runtime=self.runtime, node=node, state=state, thread_id=thread_id,
+                handoff_materials=materials if node == Node.EXECUTOR_IMPLEMENT else None,
                 prompt=prompt, model=model, reasoning_effort=effort,
                 tool_profile=profile, output_schema=result_schema(node), receipt_observer=captured_receipts.append,
                 **admission_kwargs)
@@ -704,7 +724,10 @@ class ExecutorRuntime:
         # The worker's claims cannot replace or suppress actual Host results.
 
     def correct_report(self, node, state, materials, override=None):
-        if node not in {Node.EXECUTOR_IMPLEMENT, Node.INDEPENDENT_REVIEW}:
+        pinned_runtime = self.task_runtimes.get(state.get('task_id'))
+        if pinned_runtime is not None and pinned_runtime is not self.runtime:
+            raise WorkflowError('current Task runtime changed; no report correction')
+        if node != Node.EXECUTOR_IMPLEMENT and node not in FRESH_NODES:
             raise WorkflowError('report-only correction is unavailable for this Executor activity')
         if node == Node.INDEPENDENT_REVIEW and self.objective_review_materials is not None:
             correction = {key: materials[key] for key in
@@ -733,7 +756,7 @@ class ExecutorRuntime:
             reply.metadata['host_fixed_tests'] = self.managed_test_evidence(task_id)
             return reply
         model, effort = self.report_profiles.get((task_id, node)) or self.profiles.resolve(node, override)
-        original = self.latest_review if node == Node.INDEPENDENT_REVIEW else self.main_context
+        original = self.latest_review if node in FRESH_NODES else self.main_context
         native_receipt = self._native_test_receipts.get(task_id) if node == Node.EXECUTOR_IMPLEMENT else None
         execution = getattr(self, '_execution_evidence', {}).get(task_id) if node == Node.EXECUTOR_IMPLEMENT else None
         if execution is not None:
@@ -743,14 +766,15 @@ class ExecutorRuntime:
         if native_receipt is not None:
             self.verify_native_test_evidence(state, original, native_receipt)
         policy = ToolPolicy(self.stage_policy.workspace, ToolProfile.READ_ONLY_REVIEW, ())
-        context = self.adapter.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
+        context = self.runtime.start_context(workspace=policy.workspace, model=model, reasoning_effort=effort,
             purpose=ContextPurpose.READ_ONLY_ROLE, tool_policy=policy,
             activity_metadata={'stage': state['stage_id'], 'role': 'Executor', 'purpose': 'REPORT_CORRECTION'})
         try:
             prompt = build_prompt(role_text='Original Executor: correct the saved report only; no tools or re-execution.',
                 activity=node.value, state=state, materials=materials, allowed_schema=result_schema(node, state),
                 profile=(model, effort))
-            reply = run_handoff(self.adapter, node=node, state=state, thread_id=context.thread_id,
+            reply = run_handoff(self.adapter, runtime=self.runtime, node=node, state=state, thread_id=context.thread_id,
+                handoff_materials=materials if node == Node.EXECUTOR_IMPLEMENT else None,
                 prompt=prompt, model=model, reasoning_effort=effort, tool_profile=ToolProfile.READ_ONLY_REVIEW,
                 output_schema=result_schema(node, state))
             if node == Node.INDEPENDENT_REVIEW:

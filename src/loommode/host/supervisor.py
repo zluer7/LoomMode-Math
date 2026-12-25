@@ -989,6 +989,8 @@ class SupervisorHost:
                                               name=f"loommode-worker-{operation.operation_id}")
                     operation.thread.start()
                     self._started_workers += 1
+                    self._update_cursor += 1
+                    self._condition.notify_all()
         except Exception as exc:
             with self._condition:
                 self._failure, self._closing = f"Supervisor loop failed; inspect actual effects: {exc}", True

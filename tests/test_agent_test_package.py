@@ -294,7 +294,7 @@ class AgentTestPackageTests(unittest.TestCase):
         from loommode.host import managed_native
         from unittest.mock import patch
         self.assertEqual(managed_native.SOURCE_FILES,managed_native.source_files())
-        self.assertEqual(len(managed_native.SOURCE_FILES),65)
+        self.assertIn('src/loommode/roles/deepseek_runtime.py', managed_native.SOURCE_FILES)
         self.assertIn('src/loommode/tools/public_research.py', managed_native.SOURCE_FILES)
         with tempfile.TemporaryDirectory() as name,patch.object(managed_native,'SOURCE_ROOT',Path(name)):
             decoy=Path(name)/'src/loommode/host/managed_native.py'

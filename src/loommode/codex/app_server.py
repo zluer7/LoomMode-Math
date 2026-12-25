@@ -165,6 +165,8 @@ def _safe_turn_error_summary(params: dict[str, Any]) -> dict[str, Any]:
     error = params.get("error")
     error = error if isinstance(error, dict) else {}
     info = error.get("codexErrorInfo")
+    if info == "server_overloaded":
+        info = "serverOverloaded"
     string_categories = {
         "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded",
         "rateLimitExceeded", "flexUnavailable", "serverOverloaded", "cyberPolicy",

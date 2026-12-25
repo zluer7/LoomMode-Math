@@ -1,8 +1,8 @@
 将这段提示词、产品 ZIP 和同名 SHA-256 文件交给 Codex。
 
-请协助我安装 LoomMode-Math v1.0.2-rc.1。若我尚未提供安装包，则从
-https://github.com/zluer7/LoomMode-Math/releases/tag/v1.0.2-rc.1
-的 Assets 获取 LoomMode-Math-1.0.2-rc.1.zip 及其 .zip.sha256。
+请协助我安装 LoomMode-Math v1.1.0-rc.1。若我尚未提供安装包，则从
+https://github.com/zluer7/LoomMode-Math/releases/tag/v1.1.0-rc.1
+的 Assets 获取 LoomMode-Math-1.1.0-rc.1.zip 及其 .zip.sha256。
 先按包内 docs/QUICK_START.md 完成外部校验、包内校验、新环境离线安装和导入检查。
 等我提供本次新项目、冻结题面及明确整体授权后，按 docs/User_Guide_zh.md
 完成真实装配、启动、通知转达及接续。把实际使用的入口和当前状态报告给我。

@@ -20,6 +20,7 @@ from threading import Event, Lock, Thread, current_thread
 
 from loommode.workflow.errors import WorkflowError
 from loommode.workflow.state import identity, unique_json_object
+from loommode.workflow.transitions import Node, TABLE
 from .driver import DecisionHost
 from .ownership import WorkspaceLease, _LEASES, _check_namespace, _unlinked, runtime_preflight, workspace_identity
 from .requests import DelegationRequest, OwnerRequest, request_from_text
@@ -645,6 +646,69 @@ def open_canonical(binding: dict, *, attach_only=False, restart_source=None) -> 
         raise
 
 
+def _watch_text(value, *, heartbeat=False):
+    facts = value["facts"]
+    managed = facts["managed_run"]
+    activity = facts.get("activity") or {}
+    node = activity.get("in_flight") or facts.get("node")
+    worker = (managed.get("in_flight") or {}).get("worker_alive", False)
+    routes_one_role = node in Node._value2member_map_ and node != Node.ROLE_MEMORY_CONSOLIDATION.value
+    actor = TABLE.get(Node(node), (None,))[0] if routes_one_role else None
+    result = activity.get("last_result") or {}
+    presentation = managed.get("presentation") or {}
+    task = (facts.get("task") or {}).get("task_id") or "-"
+    lines = [f"{facts.get('observed_at', '-')} [{managed['phase']}] "
+             f"{facts.get('project', '-')} / {facts.get('stage_id', '-')} / {task} "
+             f"run={managed['run_id']} cursor={managed['update_cursor']}",
+             f"  {node or '-'} role={actor.value if actor else '-'} "
+             f"worker={'alive' if worker else 'idle'} host={'alive' if managed['runtime_alive'] else 'offline'}"
+             f"{' heartbeat' if heartbeat else ''}"]
+    if not heartbeat:
+        blocks = (managed.get("failure"), result.get("explanation") or result.get("error"),
+                  presentation.get("reason"), result.get("result_ref"),
+                  (facts.get("task") or {}).get("report_ref"))
+        for text in dict.fromkeys(item for item in blocks if isinstance(item, str) and item):
+            lines.append("  " + " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())[:420])
+    return "\n".join(lines)
+
+
+def watch_updates(client, *, output_format="json"):
+    current = None
+    last_emission = time.monotonic()
+    try:
+        current = client.status()
+        while True:
+            managed = current["facts"]["managed_run"]
+            changed = current.get("changed", True)
+            closed = managed["phase"] == "CLOSED"
+            heartbeat = not changed and not closed and time.monotonic() - last_emission >= 30
+            if changed or closed or (heartbeat and output_format == "text"):
+                rendered = (_watch_text(current, heartbeat=heartbeat) if output_format == "text" else
+                            json.dumps(current, ensure_ascii=False, allow_nan=False))
+                print(rendered, flush=True)
+                last_emission = time.monotonic()
+            if closed:
+                return 0
+            cursor = managed["update_cursor"]
+            if client.created:
+                update = client.supervisor.wait_for_update(cursor, 5)
+                update["canonical_entry"] = {**client.owner.status()["canonical_entry"],
+                                             "attachment": "CREATED"}
+            else:
+                update = client.request({"op": "wait", "after_cursor": cursor, "timeout": 5})
+            current = update
+    except (OSError, WorkflowError) as exc:
+        if output_format == "json":
+            raise
+        facts = (current or {}).get("facts", {})
+        managed = facts.get("managed_run", {})
+        print(f"[OBSERVATION_UNAVAILABLE] {type(exc).__name__}; "
+              f"last verified run={managed.get('run_id', '-')} cursor={managed.get('update_cursor', '-')} "
+              f"at={facts.get('observed_at', '-')}. Reattach to the original binding with --op watch.",
+              flush=True)
+        return 2
+
+
 def main(argv=None):
     # The public coordinator calls this entry directly. Use UTF-8 for JSON
     # even when Windows starts Python with a legacy redirected code page.
@@ -653,19 +717,27 @@ def main(argv=None):
             stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description="Canonical Decision entry: foreground serve or same-live attach.")
     parser.add_argument("--binding", type=Path, required=True)
-    parser.add_argument("--op", choices=("preflight", "serve", "status", "query", "close", "checkpoint-close",
+    parser.add_argument("--op", choices=("preflight", "serve", "status", "query", "watch", "close", "checkpoint-close",
                                          "diagnostic", "safe-close", "verify-caller-relay", "pause", "resume"), default="serve")
     parser.add_argument("--restart-from", nargs=2, metavar=("RUN_ID", "SHA256"),
                         help="Start the same pinned factory at a closed Task checkpoint.")
     parser.add_argument("--frame", help="Explicit existing Owner JSON frame; attaches without constructing a Host.")
+    parser.add_argument("--watch", action="store_true", help="Display change events while serving in this window.")
+    parser.add_argument("--watch-format", choices=("json", "text"), default="json",
+                        help="Human-readable timeline for --watch or --op watch; JSON remains the default.")
     parser.add_argument("--endpoint", type=Path,
                         help="Explicit original Host endpoint for pure authenticated attach; never creates a Host.")
     args = parser.parse_args(argv)
     client = None
     try:
         binding = _json(args.binding.read_text(encoding="utf-8"))
+        if (args.watch and (args.op != "serve" or args.frame or args.endpoint is not None)
+                or args.op == "watch" and args.frame):
+            raise WorkflowError("status streaming takes no Owner frame; use serve --watch or attach with --op watch")
         if args.restart_from is not None and (args.op != "serve" or args.frame or args.endpoint is not None):
             raise WorkflowError("restart requires explicit foreground serve with the original binding")
+        if args.watch_format != "json" and not (args.watch or args.op == "watch"):
+            raise WorkflowError("watch format requires foreground or attached watch")
         if args.endpoint is not None and (args.op == "preflight" or (args.op == "serve" and args.frame is None)):
             raise WorkflowError("explicit endpoint permits only client operations; serve/preflight are forbidden")
         if args.op == "preflight":
@@ -683,8 +755,13 @@ def main(argv=None):
         client = (attach_canonical(binding, args.endpoint, safety_only=safety) if args.endpoint is not None else
                   open_canonical(binding, attach_only=args.op != "serve" or args.frame is not None,
                                  restart_source=args.restart_from))
-        frame = _json(args.frame) if args.frame is not None else {"op": "status" if args.op == "serve" else args.op}
-        print(json.dumps(client.request(frame), ensure_ascii=False, allow_nan=False), flush=True)
+        if args.watch or args.op == "watch":
+            result = watch_updates(client, output_format=args.watch_format)
+            if result:
+                return result
+        else:
+            frame = _json(args.frame) if args.frame is not None else {"op": "status" if args.op == "serve" else args.op}
+            print(json.dumps(client.request(frame), ensure_ascii=False, allow_nan=False), flush=True)
         if client.created:
             client.owner.wait_closed()  # Foreground Host only, no daemon/service/replay.
         return 0

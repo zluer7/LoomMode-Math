@@ -13,12 +13,14 @@ import time
 from .test_runner import test_execution_control, test_isolation
 
 from loommode.codex.errors import ErrorCategory, LoomModeError
+from loommode.workflow.errors import HostOperationBlocked
+from .filesystem import WorkspaceGuard
 from .runtime import BoundedToolRuntime, ToolPhase
 
 
 class HostTaskProof:
     def __init__(self, runtime: BoundedToolRuntime, *, context_ref: str, backend: str) -> None:
-        if not context_ref or backend not in {"codex_app_server", "managed_codex_cli"}:
+        if not context_ref or backend not in {"codex_app_server", "managed_codex_cli", "deepseek_chat"}:
             raise LoomModeError(ErrorCategory.CONFIG_ERROR, "explicit Host proof context/backend required")
         self.runtime, self.context_ref, self.backend = runtime, context_ref, backend
         if backend == 'managed_codex_cli':
@@ -35,7 +37,7 @@ class HostTaskProof:
         """
         runtime = self.runtime
         with runtime._lock:
-            if (self.backend != 'codex_app_server' or not binding
+            if (self.backend not in {'codex_app_server', 'deepseek_chat'} or not binding
                     or binding != runtime.task_binding):
                 raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, 'native test receipt Task binding mismatch')
             specs = [{**asdict(spec), 'argv': list(spec.argv)} for spec in runtime.policy.test_specs]
@@ -208,13 +210,49 @@ class HostTaskProof:
         if not binding or binding.get("host_context_ref") != self.context_ref:
             raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "checkpoint proof context owner mismatch")
 
+    def checkpoint_readiness(self, paths: list[str], binding: dict[str, Any],
+                             previous: dict[str, Any] | None = None) -> None:
+        """Probe without spending the single-use commit grant."""
+        self._check_context(binding)
+        runtime = self.runtime
+        runtime.assert_usable()
+        runtime.assert_effects_confirmed()
+        git = runtime.git
+        if previous is None and runtime.policy.allow_no_dev_change:
+            status = git.status()
+            if not (status.stdout.strip() or status.stderr.strip() or status.truncated or status.timed_out):
+                return  # The existing no-change proof, not staging, determines disposition.
+        readiness = git.stage_readiness(paths)
+        staged = list(git.staged_files())
+        if readiness["ready"] and previous is None and not staged:
+            return
+        head = git.log_head()
+        if head.truncated or head.stderr.strip():
+            raise HostOperationBlocked("CHECKPOINT", "BASELINE_UNAVAILABLE", "UNCONFIRMED")
+        sources = {}
+        for name in readiness["paths"]:
+            _, path = WorkspaceGuard.target(runtime.workspace, name, must_exist=False)
+            if path.exists():
+                if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
+                    raise HostOperationBlocked("CHECKPOINT", "BASELINE_UNAVAILABLE", "UNCONFIRMED")
+                with path.open("rb") as stream:
+                    sources[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                sources[name] = None
+        facts = {"head": head.stdout.splitlines()[0], "staged_paths": staged, "sources": sources}
+        if previous is not None and facts != previous:
+            raise HostOperationBlocked("CHECKPOINT", "CHECKPOINT_BASELINE_CHANGED", "UNCONFIRMED", facts=facts)
+        if staged or not readiness["ready"]:
+            reason = "INDEX_HAS_CHANGES" if staged else readiness["reason"]
+            raise HostOperationBlocked("CHECKPOINT", reason, "NOT_APPLIED", facts=facts)
+
     def exact_commit(self, *, paths: list[str], message: str) -> dict[str, Any]:
         runtime = self.runtime
         runtime.assert_usable()
         if runtime.phase != ToolPhase.COMMIT_AUTHORIZED:
             raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "accepted Host commit phase required")
         if runtime.git.staged_files():
-            raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "pre-existing staged changes require inspection")
+            raise HostOperationBlocked("CHECKPOINT", "INDEX_HAS_CHANGES", "UNCONFIRMED")
         for tool, arguments in (("loommode_git_stage", {"paths": paths}),
                                 ("loommode_git_commit", {"message": message})):
             result = runtime.handle_call({"tool": tool, "arguments": arguments})
@@ -235,8 +273,12 @@ class HostTaskProof:
                                "GIT_OPERATION_FAILED" if category in {ErrorCategory.TOOL_EXECUTION_ERROR,
                                    ErrorCategory.PROCESS_ERROR, ErrorCategory.WORKSPACE_ERROR} else
                                "TOOL_EXECUTION_FAILED")
-                raise LoomModeError(category, "Host exact commit failed",
-                                    details={"failed_tool": tool, "reason_code": reason_code})
+                if tool == "loommode_git_stage" and result.get("effects") == "NOT_APPLIED":
+                    raise LoomModeError(category, "Host exact commit rejected before staging",
+                                        details={"failed_tool": tool, "reason_code": reason_code})
+                raise HostOperationBlocked("CHECKPOINT", reason_code, "UNCONFIRMED",
+                                           facts={"failed_tool": tool, "category": category.value,
+                                                  "tool_effects": result.get("effects")})
         if self._managed_tests is not None:
             self._managed_checkpoint_inventory = copy.deepcopy(runtime.git.inventory())
         return result["output"]

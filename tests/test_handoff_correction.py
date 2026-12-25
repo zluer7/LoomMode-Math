@@ -12,7 +12,7 @@ from loommode.codex.adapter import AdapterTurnResult
 from loommode.codex.errors import ErrorCategory, ErrorRecord
 from loommode.roles.contracts import parse_result
 from loommode.tools.runtime import ToolPhase, ToolProfile
-from loommode.workflow.errors import WorkflowError
+from loommode.workflow.errors import OutputProblem, ReadOnlyHandoffUnavailable, WorkflowError
 from loommode.workflow.managed_cli import parse_completed_cli_result, cli_argv
 from loommode.workflow.transitions import Node
 from tests.fake_workflow_adapter import FakeWorkflowAdapter
@@ -82,6 +82,136 @@ class HandoffCorrectionTests(unittest.TestCase):
     def report(self):
         return response(Node.EXECUTOR_IMPLEMENT, 'REPORT_READY', evidence=PASS_EVIDENCE)
 
+    def test_normal_repair_records_confirmed_content_without_default_count_stop(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        scene = self.scene()
+        scene.advance(Node.PROMOTER_RESULT_REVIEW)
+        engine = scene.engine
+        state = engine.state
+        path = engine.executor.stage_policy.workspace / 'calc.py'
+        scope = ['calc.py']
+        audit = {'tool': 'loommode_replace_file', 'result': 'success', 'target': scope[0],
+                 'evidence': {'after_sha256': sha256(path.read_bytes()).hexdigest()}}
+        captured = {'binding': {'scope': scope}, 'adapter_receipt': {'terminal_status': 'completed', 'tool_audit': [audit]}}
+        engine.executor._execution_evidence[state.task_id] = captured
+        engine.executor.adapter.config = SimpleNamespace(bounded_host_file_edits=True)
+        with patch.object(engine, '_execution_material', return_value={'evidence': captured}):
+            first = engine._consume_allowance(state, 'repair', {'action': 'TASK_REPAIR', 'handoff': 'First correction'})
+            self.assertTrue(engine._allowance_available(state, 'repair'))
+            old = path.read_bytes()
+            path.write_bytes(old + b'\n# Confirmed second content.\n')
+            with self.assertRaisesRegex(WorkflowError, 'confirmed tool effect'):
+                engine._consume_allowance(state, 'repair', {'action': 'TASK_REPAIR', 'handoff': 'Unconfirmed correction'})
+            audit['evidence']['after_sha256'] = sha256(path.read_bytes()).hexdigest()
+            second = engine._consume_allowance(state, 'repair', {'action': 'TASK_REPAIR', 'handoff': 'Distinct correction'})
+            self.assertNotEqual(scene.artifacts.read_json(first)['source']['confirmed_content'],
+                                scene.artifacts.read_json(second)['source']['confirmed_content'])
+            self.assertTrue(engine._allowance_available(state, 'repair'))
+            self.assertEqual(engine._allowance_totals(state)['repair'], 2)
+
+    def test_decision_keeps_outstanding_original_result_review_before_followup(self):
+        scene = self.scene()
+        scene.advance(Node.PROMOTER_RESULT_REVIEW)
+        engine = scene.engine
+        state = engine.state
+        finding = engine.artifacts.save('DECISION', json.dumps({
+            'resume_node': Node.PROMOTER_RESULT_REVIEW.value, 'requested_treatment': 'FOLLOWUP_DECOMPOSITION',
+            'category': 'INTERNAL_FINDING', 'evidence_refs': [],
+        }))
+        state.decision_handoff_ref = finding
+        decision = mediation('FOLLOWUP_DECOMPOSITION', handoff='Close the original review before any selection.')
+        decision['mediation'].update(handoff_ref=finding, notice=None)
+        if state.task_id not in engine._unclosed_tasks(state):
+            self.fail('The fixture must still require closure of its original Task')
+        with self.assertRaisesRegex(OutputProblem, 'original result review still has outstanding obligations'):
+            engine._check_handoff(Node.DECISION_MEDIATION, decision, state)
+        decision['mediation']['outcome'] = 'RETAIN_INTERNAL'
+        engine._check_handoff(Node.DECISION_MEDIATION, decision, state)
+        self.assertEqual(engine._mediate(state, decision), Node.PROMOTER_RESULT_REVIEW)
+        self.assertIsNone(state.acceptance_ref)
+
+    def test_unavailable_read_only_review_retains_result_and_resumes_after_decision(self):
+        scene = self.scene()
+        node = Node.PROMOTER_RESULT_REVIEW
+        scene.advance(node)
+        engine = scene.engine
+        report_ref = engine.state.latest_execution_report_ref
+        git_before = scene.git_facts()
+
+        failure = ReadOnlyHandoffUnavailable('known-review', {'terminal_status': 'failed'}, {'first_turn_id': 'old-review'})
+        with patch.object(engine.roles, 'invoke', side_effect=failure):
+            engine.step()
+        self.assertEqual(engine.state.current_node, Node.DECISION_MEDIATION)
+        finding_ref = engine.state.decision_handoff_ref
+        finding = scene.artifacts.read_json(finding_ref)
+        self.assertEqual(finding['origin_activity'], node)
+        self.assertEqual(finding['category'], 'INTERNAL_FINDING')
+        self.assertTrue(scene.artifacts.read_json(finding['evidence_refs'][0])['invocation']['host_read_only_unavailable'])
+
+        judgment = mediation('RETAIN_INTERNAL', handoff='Resume review using the unchanged saved result and tool evidence.')
+        judgment['mediation'].update(handoff_ref=finding_ref, notice=None)
+        scene.adapter.script.insert(0, (Node.DECISION_MEDIATION, judgment))
+        engine.step()
+        self.assertEqual(engine.state.current_node, node)
+        self.assertEqual(engine.state.latest_execution_report_ref, report_ref)
+        self.assertIn(engine.state.mediation_result_ref, engine._materials(engine.state, node))
+        self.assertEqual(scene.git_facts(), git_before)
+        engine.step()
+        self.assertIsNotNone(engine.state.acceptance_ref)
+        self.assertEqual(scene.git_facts(), git_before)
+
+    def test_selection_supplies_original_retained_mediation_for_current_task(self):
+        engine = self.scene().engine
+        state = engine.state
+
+        def save_direction(task_id, reason):
+            finding = engine.artifacts.save('DECISION', json.dumps({
+                'stage_id': state.stage_id,
+                'task_id': task_id,
+                'reason': reason,
+            }))
+            direction = engine.artifacts.save('DECISION', json.dumps({
+                'mediation': {'handoff_ref': finding},
+            }))
+            return finding, direction
+
+        unrelated = save_direction('FX-A1-A99', 'An unrelated Task finding.')
+        original = save_direction(state.task_id, 'Permit a normal proof follow-up.')
+        latest = save_direction(state.task_id, 'Keep the original limits and resume selection.')
+        state.artifact_refs['DECISION_MEDIATION_RESULT'] = [unrelated[1], original[1], latest[1]]
+        state.mediation_result_ref = latest[1]
+
+        materials = engine._materials(state, Node.TASK_SELECTION)
+        for ref in (*original, *latest):
+            self.assertEqual(materials[ref], engine.artifacts.read(ref))
+        self.assertNotIn(unrelated[1], materials)
+
+    def test_decision_acceptance_can_review_completed_effects_without_reimplementation(self):
+        scene = self.scene()
+        scene.advance(Node.PROMOTER_RESULT_REVIEW)
+        engine = scene.engine
+        state = engine.state
+        node = Node.PROMOTER_DECISION_ACCEPTANCE
+        state.current_node = node.value
+        state.decision_treatment_used = True
+        git_before = scene.git_facts()
+
+        attempt = response(node, 'DECISION_ACCEPTED')
+        with self.assertRaisesRegex(OutputProblem, 'unchanged Final cannot authorize'):
+            engine._check_handoff(node, attempt, state)
+        self.assertEqual(engine._guard_route(state, node, attempt), Node.DECISION_MEDIATION)
+
+        review = response(node, 'REQUEST_INDEPENDENT_REVIEW')
+        engine._check_handoff(node, review, state)
+        self.assertEqual(engine._guard_route(state, node, review), Node.INDEPENDENT_REVIEW)
+        self.assertTrue(state.independent_review_used)
+        self.assertIsNone(state.acceptance_ref)
+        self.assertEqual(scene.git_facts(), git_before)
+        with self.assertRaisesRegex(OutputProblem, 'unused review path'):
+            engine._check_handoff(node, review, state)
+
     def test_host_records_empty_stage_triage_without_reopening_task(self):
         scene = self.scene()
         node = Node.STAGE_ISSUE_TRIAGE
@@ -149,6 +279,9 @@ class HandoffCorrectionTests(unittest.TestCase):
                                        before.as_dict())
         for key in ('stage_id', 'goal', 'plan_ref', 'acceptance_ref'):
             reply['knowledge'][key] = None
+        for item in reply['knowledge']['chain']:
+            for key in ('series_id', 'checkpoint_ref', 'disposition'):
+                item[key] = None
         scene.adapter.replies[node] = [json.dumps(reply)]
         scene.advance(Node.STAGE_CLOSE_SYNC)
 
@@ -170,8 +303,9 @@ class HandoffCorrectionTests(unittest.TestCase):
                                        state.as_dict())
         for key in ('stage_id', 'goal', 'plan_ref', 'acceptance_ref'):
             valid['knowledge'][key] = None
+        valid['knowledge']['residuals'] = []
         invalid = copy.deepcopy(valid)
-        invalid['knowledge']['residuals'] = []
+        invalid['knowledge']['evidence_refs'] = ['unregistered-evidence']
         scene.adapter.replies[node] = [json.dumps(invalid)]
         scene.adapter.script.insert(1, (node, valid))
 
@@ -349,8 +483,73 @@ class HandoffCorrectionTests(unittest.TestCase):
         scene.adapter.replies[Node.DECISION_MEDIATION] = ['Decision reached; missing control.']
         scene.engine.step()
         self.assertEqual(scene.engine.state.current_node, Node.PROMOTER_RESULT_REVIEW)
-        self.assertEqual(scene.engine.state.mediation_counts['report-correction|FX-A1-A0|DECISION_MEDIATION'], 1)
+        key = f'report-correction|FX-A1-A0|DECISION_MEDIATION|{scene.engine.state.decision_handoff_ref}'
+        self.assertEqual(scene.engine.state.mediation_counts[key], 1)
         scene.advance(Node.TASK_COMPLETE)
+
+    def test_stage_review_rejection_uses_the_fresh_read_only_correction(self):
+        scene = NoChangeScene(self.root, adapter_type=ReplyAdapter, mixed=True)
+        self.scenes.append(scene)
+        node = Node.STAGE_REVIEW
+        scene.advance(node)
+        acceptable = copy.deepcopy(scene.adapter.script[0][1])
+        scene.adapter.script.insert(1, (node, acceptable))
+        scene.adapter.replies = {node: ['Stage review is missing the structured result']}
+        scene.engine.step()
+        self.assertEqual(scene.engine.state.current_node, Node.STAGE_PLANNING)
+        self.assertIsNone(scene.engine.state.formal_task_intent_ref)
+        calls = [item for item in scene.adapter.prompts if f'\nACTIVITY: {node.value}\n' in item['prompt']]
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call['tool_profile'] == ToolProfile.READ_ONLY_REVIEW for call in calls))
+        self.assertNotEqual(calls[0]['thread_id'], calls[1]['thread_id'])
+
+    def test_rejected_normal_decision_handoff_is_resolved_without_redispatch(self):
+        scene = self.scene()
+        node = Node.STAGE_MACHINE_CLOSE
+        scene.advance(node)
+        before = dict(scene.engine.state.task_checkpoint_refs)
+        normal = response(node, 'MACHINE_CLOSE_READY')
+        scene.adapter.script.insert(1, (node, copy.deepcopy(normal)))
+        scene.adapter.replies[node] = ['missing result', 'still missing']
+        scene.engine.step()
+        state = scene.engine.state
+        self.assertEqual(state.current_node, Node.DECISION_MEDIATION)
+        finding = scene.artifacts.read_json(state.decision_handoff_ref)
+        self.assertEqual(finding['requested_treatment'], 'HANDOFF_CORRECTION')
+        self.assertFalse(state.in_flight_activity)
+        self.assertEqual(state.task_checkpoint_refs, before)
+
+        resolution = mediation('RETAIN_INTERNAL', handoff=json.dumps(normal))
+        resolution['mediation'].update(handoff_ref=state.decision_handoff_ref, notice=None)
+        scene.adapter.script.insert(0, (Node.DECISION_MEDIATION, resolution))
+        scene.engine.step()
+        self.assertEqual(scene.engine.state.current_node, node)
+        calls = len(scene.adapter.prompts)
+        scene.engine.step()
+        self.assertEqual(scene.engine.state.current_node, Node.STAGE_KNOWLEDGE)
+        self.assertEqual(len(scene.adapter.prompts), calls)
+        self.assertEqual(scene.engine.state.task_checkpoint_refs, before)
+
+    def test_failed_mediation_retains_original_finding_without_recursive_dispatch(self):
+        scene = self.scene()
+        node = Node.STAGE_MACHINE_CLOSE
+        scene.advance(node)
+        normal = response(node, 'MACHINE_CLOSE_READY')
+        scene.adapter.script.insert(1, (node, copy.deepcopy(normal)))
+        scene.adapter.replies[node] = ['missing result', 'still missing']
+        scene.engine.step()
+        original = scene.engine.state.decision_handoff_ref
+        wrong = mediation('RETAIN_INTERNAL', handoff='repeat the same unvalidated control')
+        wrong['mediation'].update(handoff_ref=original, notice=None)
+        scene.adapter.script[:0] = [(Node.DECISION_MEDIATION, copy.deepcopy(wrong)), (Node.DECISION_MEDIATION, wrong)]
+        scene.engine.step()
+        state = scene.engine.state
+        self.assertEqual(state.current_node, Node.HUMAN_BLOCK)
+        self.assertIsNone(state.in_flight_activity)
+        self.assertEqual(state.decision_handoff_ref, original)
+        self.assertIsNone(state.mediation_result_ref)
+        self.assertEqual(scene.artifacts.read_json(state.last_result['result_ref'])['activity'],
+                         Node.DECISION_MEDIATION.value)
 
     def test_ambiguous_controls_and_duplicate_keys_are_not_accepted(self):
         report = self.report()

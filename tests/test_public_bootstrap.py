@@ -543,36 +543,63 @@ class PublicBootstrapTests(unittest.TestCase):
         self.assertTrue(rows['A1']['closure_required'])
         self.assertTrue(rows['A2']['closure_required'])
 
-    def test_correlated_read_only_closeout_overload_uses_one_fresh_accounted_invocation(self):
+    def test_correlated_read_only_result_review_overload_uses_one_fresh_accounted_invocation(self):
         from dataclasses import replace
         from unittest.mock import Mock
         from loommode.codex.adapter import AdapterTurnResult
         from loommode.codex.errors import ErrorCategory, ErrorRecord
+        from loommode.roles.contracts import result_schema
         from loommode.roles.runtime import run_handoff
         from loommode.tools.runtime import ToolProfile
+        from loommode.workflow.errors import ReadOnlyHandoffUnavailable
         from loommode.workflow.transitions import Node
+        from tests.workflow_support import response
 
         unavailable = AdapterTurnResult(False, 'thread', 'failed-turn', 'failed', None, (), (), 1,
                     ErrorRecord(ErrorCategory.TURN_FAILED, 'capacity', details={
                         'status': 'failed', 'turn_error': {'codexErrorInfo': 'serverOverloaded'}}), ())
-        ready = replace(unavailable, success=True, turn_id='completed-turn', terminal_status='completed',
-                        structured_result={'action': 'SUMMARY_READY'}, error=None)
+        node = Node.PROMOTER_RESULT_REVIEW
+        state = {'project': 'FX', 'stage_id': 'FX-A1', 'task_id': 'FX-A1-A1'}
+        kwargs = {'thread_id': 'thread', 'model': 'fixture', 'reasoning_effort': 'low',
+                  'tool_profile': ToolProfile.READ_ONLY_REVIEW, 'output_schema': result_schema(node, state)}
+        def ready(**kwargs):
+            value = kwargs['result_validator'](json.dumps(response(node, 'REQUEST_INDEPENDENT_REVIEW')))
+            return replace(unavailable, success=True, turn_id='completed-turn', terminal_status='completed',
+                           structured_result=value, error=None)
         adapter = Mock()
         adapter.last_safe_observation = {'stage': 'terminal_publication', 'terminal_status': 'failed',
                                          'thread_correlated': True, 'turn_correlated': True}
-        adapter.run_turn.side_effect = [unavailable, ready]
+        turns = [None, ready]
+        def call(**kwargs):
+            handler = turns.pop(0)
+            return unavailable if handler is None else handler(**kwargs)
+        adapter.run_turn.side_effect = call
         with patch('loommode.roles.runtime.sleep'):
-            reply = run_handoff(adapter, node=Node.OWNER_SUMMARY, state={}, thread_id='thread', model='fixture', reasoning_effort='low',
-                                tool_profile=ToolProfile.READ_ONLY_REVIEW)
+            reply = run_handoff(adapter, node=node, state=state, **kwargs)
         self.assertEqual(adapter.run_turn.call_count, 2)
         self.assertEqual(reply.metadata['host_read_only_retry']['first_turn_id'], 'failed-turn')
 
         adapter.reset_mock()
+        adapter.run_turn.side_effect = [unavailable, replace(unavailable, turn_id='second-failed-turn')]
+        with patch('loommode.roles.runtime.sleep'), self.assertRaises(ReadOnlyHandoffUnavailable) as exhausted:
+            run_handoff(adapter, node=node, state=state, **kwargs)
+        self.assertEqual(adapter.run_turn.call_count, 2)
+        self.assertEqual(exhausted.exception.prior_retry['first_turn_id'], 'failed-turn')
+        self.assertEqual(exhausted.exception.safe_observation['provider_terminal']['category'], 'serverOverloaded')
+
+        adapter.reset_mock()
         adapter.run_turn.side_effect = [replace(unavailable, tool_audit=(Mock(tool='loommode_read_file'),))]
         with patch('loommode.roles.runtime.sleep'), self.assertRaisesRegex(WorkflowError, 'Adapter invocation failed'):
-            run_handoff(adapter, node=Node.OWNER_SUMMARY, state={}, thread_id='thread', model='fixture', reasoning_effort='low',
-                        tool_profile=ToolProfile.READ_ONLY_REVIEW)
+            run_handoff(adapter, node=node, state=state, **kwargs)
         self.assertEqual(adapter.run_turn.call_count, 1)
+
+        adapter.reset_mock()
+        adapter.run_turn.side_effect = [replace(unavailable, error=ErrorRecord(ErrorCategory.TURN_FAILED,
+            'capacity', details={'status': 'failed', 'turn_error': {'codexErrorInfo': 'usageLimitExceeded'}}))]
+        with patch('loommode.roles.runtime.sleep'), self.assertRaises(WorkflowError) as failure:
+            run_handoff(adapter, node=node, state=state, **kwargs)
+        self.assertEqual(adapter.run_turn.call_count, 1)
+        self.assertEqual(failure.exception.safe_observation['provider_terminal']['category'], 'usageLimitExceeded')
 
     @staticmethod
     def followup_grant(workspace):

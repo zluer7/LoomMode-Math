@@ -32,12 +32,74 @@ class HostModelRouting:
     decision_selector: object = field(default=None, repr=False)
     decision_selector_profile: str | None = None
     transport: object = field(default=None, repr=False)
+    runtime: object = field(default=None, repr=False)
+    profiles: object = field(default=None, repr=False)
+    executor_runtime: object = field(default=None, repr=False)
+    executor_profiles: object = field(default=None, repr=False)
+
+    @classmethod
+    def default_runtime(cls, runtime, profiles, *, executor_runtime=None, executor_profiles=None):
+        """Trusted lifecycle assembly; omitted Executor settings inherit the driver."""
+        return cls(None, None, None, None, runtime=runtime, profiles=profiles,
+                   executor_runtime=executor_runtime, executor_profiles=executor_profiles)
 
     def bind(self, roles, executor):
+        if any(value is not None for value in
+               (self.runtime, self.profiles, self.executor_runtime, self.executor_profiles)):
+            if any(value is not None for value in (self.config, self.grant, self.credential_loader,
+                    self.ledger_path, self.decision_selector, self.decision_selector_profile, self.transport)):
+                raise WorkflowError('default runtime and API routing require separate explicit assembly')
+            return bind_default_runtime(roles, executor, self.runtime, self.profiles,
+                executor_runtime=self.executor_runtime, executor_profiles=self.executor_profiles)
         options = {'transport': self.transport} if self.transport is not None else {}
         return bind_model_routing(roles, executor, self.config, self.grant,
             self.credential_loader, self.ledger_path, self.decision_selector,
             decision_selector_profile=self.decision_selector_profile, **options)
+
+
+def bind_default_runtime(roles, executor, runtime, profiles, *, executor_runtime=None, executor_profiles=None):
+    """Validate both selections before allocation or changing either binding."""
+    from loommode.roles.runtime import ModelProfiles, CodexHandoffRuntime
+    from loommode.workflow.implementation import CODEX_APP_SERVER
+    from loommode.roles.deepseek_runtime import DeepSeekHandoffRuntime
+    selected = runtime if executor_runtime is None else executor_runtime
+    selected_profiles = profiles if executor_profiles is None else executor_profiles
+    if (roles.adapter is not executor.adapter
+            or roles.policy.workspace.resolve() != executor.stage_policy.workspace.resolve()
+            or roles.contexts or roles.explanation_context or executor.main_context or executor.latest_review
+            or executor.task_requests or executor.task_start_contexts
+            or roles.model_router is not None or executor.model_router is not None
+            or executor.implementation_config.backend != CODEX_APP_SERVER
+            or executor.implementation_config_provider is not None or executor._managed_session is not None):
+        raise WorkflowError('default runtime requires idle shared authority and compatible backend')
+    execution_authority = getattr(selected, 'authority', None)
+    if execution_authority is not roles.adapter and (
+            type(selected) is not DeepSeekHandoffRuntime or execution_authority.registry is not roles.adapter.registry
+            or execution_authority.workspace_guard.allowed_roots != roles.adapter.workspace_guard.allowed_roots):
+        raise WorkflowError('separate Executor runtime requires shared authority through the Host workspace and Context Registry')
+    for candidate, candidate_profiles, authority in ((runtime, profiles, roles.adapter),
+                                                       (selected, selected_profiles, execution_authority)):
+        if (authority is None or getattr(candidate, 'authority', None) is not authority
+                or not isinstance(getattr(candidate, 'runtime_name', None), str) or not candidate.runtime_name.strip()
+                or any(not callable(getattr(candidate, method, None)) for method in
+                       ('start_context', 'resume_context', 'preflight_context', 'execute', 'release'))
+                or not isinstance(candidate_profiles, ModelProfiles)
+                or not candidate_profiles.defaults
+                or len({value[0] for value in candidate_profiles.defaults.values()}) != 1
+                or any(value not in candidate_profiles.verified for value in candidate_profiles.defaults.values())):
+            raise WorkflowError('default runtime requires shared authority, qualified single-model profiles and lifecycle')
+    if selected is not runtime and type(selected) is not CodexHandoffRuntime and not callable(
+            getattr(selected, 'cancel_active', None)):
+        raise WorkflowError('independent Executor runtime requires owned cancellation')
+    if executor.native_admission is not None and type(selected) is not CodexHandoffRuntime:
+        raise WorkflowError('native admission is bound to the existing Codex runtime')
+    shared = ModelProfiles(dict(profiles.defaults), set(profiles.verified))
+    roles.runtime, roles.profiles = runtime, shared
+    executor.runtime = selected
+    executor.adapter = execution_authority
+    executor.profiles = (shared if selected_profiles is profiles else
+        ModelProfiles(dict(selected_profiles.defaults), set(selected_profiles.verified)))
+    return runtime
 
 
 class CodexDecisionSelector:

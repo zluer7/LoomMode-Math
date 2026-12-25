@@ -1,4 +1,4 @@
-# LoomMode-Math 第一阶段启动与接续
+# LoomMode-Math 启动与接续
 
 ## User inputs
 
@@ -34,6 +34,21 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 
 最后一条在普通 Windows 独立持久终端执行。查询实际修订号，以已显示授权范围和原 `--frame` 发出自动 START。普通阶段通知从 `control --op status` 的 `facts.owner_notice` 读取，无需送达登记。只在 Owner 明确委托的审阅窗口中，按实际通知使用 `notice` 观察与原窗口登记入口。撤销和反对沿用 Canonical Owner 请求。
 
+在普通 Windows PowerShell 的独立可见终端启动 Host。另一个终端提交原授权范围下的 START，随后可用同一绑定附着。协调对话或附着观察端的退出可与原 Host 的生命周期分开处理。
+
+```powershell
+$entry = 'C:\path\to\LoomMode\tools\loommode.py'
+$binding = 'C:\path\to\Binding\canonical-binding.json'
+python -B $entry --binding $binding --op serve --watch --watch-format text
+# 在另一个终端使用相同的变量与原 binding
+python -B $entry --binding $binding --op watch --watch-format text
+python -B $entry --binding $binding --op status
+```
+
+文本输出包含运行 ID、游标、观测时间、Stage、Task、角色节点、Worker、Host、结果摘要及正式工件引用。无新变更时约每 30 秒显示一次最近可信现场。原 JSON 输出仍为默认，供脚本和后续界面继续消费。观察失联时记录最后确认的运行 ID、游标和时间。使用原 binding 重新执行 `--op watch` 可附着仍健康的原 Host。
+
+附着窗口用 Ctrl+C 退出，原 Host 继续。使用原 binding 的 `--op pause` 可待当前活动加入后暂停，`--op resume` 恢复该委托。正常结束用 `--op close`。活动中发出 close 会进入排空，客户端超时后查原控制台与原端点，确认 `CLOSED` 和 Writer 释放再作下一步。前台 Host 所在窗口自身退出时，持续可见性和运行生命周期取决于该进程。关闭或失联均应以实际状态、原回执和受支持的恢复入口为准。
+
 换对话时交接原绑定与实际 endpoint，仍用同一入口查询、暂停、恢复和正常结束。核对受管接受、检查点、Stage Record 和最终通知后交付。归档实际运行的这些回执和原结果。结构固定测试只验证题面字节和基本交付结构，数学正确性以适用独立审查及具体证明为依据。
 
 ## Product 检查点试用
@@ -43,6 +58,8 @@ python -B tools/loommode_coordinate.py control --binding BINDING_JSON --op serve
 启用 `checkpoint_restart` 的绑定可在手动委托、已验收并完成检查点后的空闲 `TASK_SELECTION` 执行 `--op checkpoint-close`。保存原返回的 `closed_checkpoint.run_id` 和 `closed_checkpoint.sha256`，确认 Writer 已释放及原终端退出。再用同一绑定在普通独立终端运行 `--op serve --restart-from RUN_ID SHA256`。核对 `canonical_entry.restarted_from`、原 Task 检查点和相同工件。新进程的同一原阶段可从 Task 选择继续，额度和日期以原 Caller 授权为准。
 
 普通任务问题优先沿当前角色、Promoter 和必要 Decision 的原路由处理。`HUMAN_BLOCK` 或托管 `STOPPED` 的后续动作取决于真实阻断原因和已具备的接续入口。状态为 `FAILED` 或效果未知时保留原 State、正式报告和账本。通过原 endpoint 的 `--op diagnostic` 了解 Worker 及 Writer，再按实际条件使用既有 `safe-close`。该路径只收束当前 Host 资源，业务接续仍须经实际检查点和原授权验证。
+
+正常 setup 会对已授权的精确暂存路径提供只读准备诊断。提交授权前重复核对。已接受结果发生前置阻断时，原报告、接受和检查点义务随真实回执进入 Decision；Promoter 核对后由 Host 重新检查实际准入和原产物。真实提交写入效果不明时冻结有关写操作，仅提供可安全取得的调查事实。检查点失败凭据及原接受分开保存。
 
 以 `automatic:true` 启动后，使用同一入口的 `--op pause` 等待已提交工作收束。`PAUSE_PENDING` 表示仍在等待 Worker，`PAUSED` 表示本次普通推进已停在加入边界。Writer 仍由原 Host 持有。Owner 明确设置且已经生效的软窗口继续计时。`--op resume` 校验原绑定后恢复同一委托的正常暂停。遇到保护性停止，使用原诊断和适用的正式处置入口。需要立即反对或止停时，使用原有 Owner 反对或紧急暂停入口。
 
@@ -68,4 +85,21 @@ Owner 明确委托开放目标时，可在 `MAJOR_PHASE` 原授权中填写 `"op
 
 当确有进一步证据或实质工作要做，Decision 可发出内部 `FOLLOWUP_DECOMPOSITION` 指令，Promoter 用普通 Task 和前向编号落实。应引用实际 Decision 回执。检查点完成后，Host 向 Decision 提供原命令、报告和检查点，Decision 裁决下一步。
 
-当 Owner 明确授权同一 Stage 内的多个本地检查点，setup 的 Stage policy 可提供唯一 Git 消息模板 `[{task_id}] Record research checkpoint`。首次正式 Task 使用实际 ID，后继使用 Promoter 选定的新 ID 及在 Stage 授权内的文件子集。固定测试、Writer、报告验证和 Git 检查点保持原门禁。已冻结授权或精确任务范围只在本来的范围内生效。 [治理补充](LoomMode_Delegation_Governance_Supplement_v001.md)
+当 Owner 明确授权同一 Stage 内的多个本地检查点，setup 的 Stage policy 可提供唯一 Git 消息模板 `[{task_id}] Record research checkpoint`。首次正式 Task 使用实际 ID。setup 请求可用 first_task_writable 指定首 Task 的有序可写子集，省略则继承 policy.writable。后继使用 Promoter 选定的新 ID 及在 Stage 授权内的文件子集。固定测试、Writer、报告验证和 Git 检查点保持原门禁。已冻结授权或精确任务范围只在本来的范围内生效。 [治理补充](LoomMode_Delegation_Governance_Supplement_v001.md)
+
+## DeepSeek 工作流接入
+
+在一次独立部署的受信 setup 请求中，用以下对象替代原 `codex` 对象。默认五角色继承 `driver`。需要分离时增加 `executor`，由该模型承担 Executor 实施及其 fresh 审查活动。Promoter 和 Decision 继续按驱动配置判断、接受和组织任务。Git 检查点由 Host 在真实接受后执行。
+
+```json
+{
+  "api_runtime": {
+    "driver": "deepseek-v4-pro",
+    "executor": "deepseek-flash"
+  }
+}
+```
+
+原请求仍须提供阶段与资源依据、受信工作区、固定测试和精确写入范围。DeepSeek 资源记录的 `route` 使用 `deepseek_chat`。在启动窗口设置 `LOOMMODE_DEEPSEEK_CREDENTIAL_FILE`，其值仅为外部本地密钥文件的位置。Host 读入后清除环境变量，固定测试及 Git 不继承密钥或该路径。将测试服务授权和可传输材料范围一起审批。试验使用合成项目资料。普通调度仍使用 canonical START、状态、暂停、结束和前台 watch。
+
+此入口使用 DeepSeek 官方 Chat Completions HTTPS 和本地 LoomMode 工具。每次请求记录活动、角色、请求摘要、实际模型及服务返回用量。工具由现有 BoundedToolRuntime 执行，包含授权内读取、已有文件中的精确替换、固定测试与只读 Git 检查。模型无需本机 shell。独立 API 入口支持单 Stage。混合入口保留获准的 codex 对象，api_runtime 只设置 executor，资源记录使用 codex_app_server_with_deepseek_executor 并提供固定 Caller 授权。混合入口未启用跨 Provider 数值额度、公开检索工具或跨 Host 检查点恢复。混合双阶段已有较早候选实证，本发行的双阶段 Lean 验收采用 Codex。

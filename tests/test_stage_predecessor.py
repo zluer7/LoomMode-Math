@@ -183,6 +183,32 @@ class StagePredecessorTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'result.action: unknown enum'):
             validate(response(node, 'STAGE_READY'), series)
 
+    def test_bounded_completion_accepts_empty_assessments_with_exact_checkpoint(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scene = NoChangeScene(directory, native=True)
+        scene.advance(Node.COMMIT_AUTHORIZATION)
+        scene.advance(Node.TASK_SELECTION)
+        engine = scene.engine
+        state = engine.state
+        task = state.task_id
+        engine.authority['owner-bounded'] = json.dumps({
+            'origin': 'OWNER_SCOPE_GRANT', 'scope': 'EXPLICIT_BOUNDED_SCOPE', 'scope_id': 'FX-bounded',
+            'project': state.project, 'workspace': str(scene.repo), 'major_phase': 'FX-A',
+            'stage_ids': [state.stage_id], 'series_ids': [], 'task_ids': [task], 'relationships': {},
+        })
+        engine.scope_grants['owner-bounded'] = ScopeGrant.from_authority('owner-bounded', engine.authority['owner-bounded'])
+        engine.select_grant('EXPLICIT_BOUNDED_SCOPE', reference='owner-bounded', scope_id='FX-bounded')
+        close = response(Node.TASK_SELECTION, 'SCOPE_COMPLETE', completion={
+            'scope': 'EXPLICIT_BOUNDED_SCOPE', 'scope_id': 'FX-bounded', 'accepted_task_ids': [task],
+            'checkpoint_refs': ['wrong-reference'], 'residuals': [], 'remaining_stage_work': [],
+            'reason': 'The sole delegated Task was verified and checkpointed',
+        })
+        with self.assertRaisesRegex(WorkflowError, 'lacks actual accepted checkpoint chain'):
+            engine._guard_route(state, Node.TASK_SELECTION, close)
+        close['completion']['checkpoint_refs'] = [state.task_checkpoint_refs[task]]
+        self.assertEqual(engine._guard_route(state, Node.TASK_SELECTION, close), Node.COMPLETED)
+        self.assertEqual(state.scope_completion, close['completion'])
+
     def test_ordinary_pause_drains_worker_and_resumes_same_automatic_delegation(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scene = NoChangeScene(directory, native=True)

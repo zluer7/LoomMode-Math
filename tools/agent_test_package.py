@@ -63,7 +63,8 @@ def prepare(source,specification):
         selected[target]=(raw,origin)
     actual={p.relative_to(source).as_posix() for p in (source/'src').rglob('*.py')}
     declared={origin for raw,origin in selected.values() if origin.startswith('src/') and origin.endswith('.py')}
-    if actual!=declared or len(actual)!=66:raise ValueError('complete reviewed 66-file production closure required')
+    if not actual or actual != declared:
+        raise ValueError('package specification must enumerate the complete production source closure')
     return selected
 
 

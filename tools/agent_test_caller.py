@@ -392,8 +392,10 @@ class PhaseCaller(OneTaskCaller):
             if engine.soft_window_policy is not None:
                 relay = CallerRelayVerification(self.host, self.task, self.caller_id, self.relay_pin)
                 engine.caller_relay_verification = engine.roles.caller_relay_verification = relay
-            engine.executor.native_admission = NativeExecutorAdmission(
-                self.host, self.task, self.caller_id, self.reserve_native, self.seal_native)
+            from loommode.roles.runtime import CodexHandoffRuntime
+            if type(engine.executor.runtime) is CodexHandoffRuntime:
+                engine.executor.native_admission = NativeExecutorAdmission(
+                    self.host, self.task, self.caller_id, self.reserve_native, self.seal_native)
 
     @property
     def relay_name(self):
@@ -420,8 +422,18 @@ def _install_guards(host, caller, *, restart=None):
             relay.restore_checkpoint(restart['relay'])
         if caller.checkpoint_snapshot() != restart:
             raise WorkflowError('original Caller evidence changed before checkpoint continuation')
-    host.require_native_executor_admission(task_id=caller.task, caller_id=caller.caller_id,
-                                         reserve=caller.reserve_native, seal=caller.seal_native)
+    from loommode.roles.runtime import CodexHandoffRuntime
+    from loommode.roles.deepseek_runtime import DeepSeekHandoffRuntime
+
+    executor = host.engine.executor
+    if type(executor.runtime) is CodexHandoffRuntime:
+        host.require_native_executor_admission(task_id=caller.task, caller_id=caller.caller_id,
+                                             reserve=caller.reserve_native, seal=caller.seal_native)
+    elif type(executor.runtime) is DeepSeekHandoffRuntime:
+        def verify_provider_authority():
+            engine = host.engine
+            engine.caller_verification._check(engine.authority)
+        executor.adapter.client.check_authority = verify_provider_authority
     adapter = host.engine.roles.adapter
     original = adapter.run_turn
     adapter.run_turn = lambda **kwargs: caller.run_turn(original, **kwargs)

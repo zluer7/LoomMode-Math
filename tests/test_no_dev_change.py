@@ -319,8 +319,10 @@ class NoDevChangeTests(unittest.TestCase):
         self.assertTrue(at_gate["status"])
         self.assertEqual(scene.runtime().task_start_inventory["status"], "")
         scene.runtime().task_start_inventory = None
-        with self.assertRaises(WorkflowError):
-            scene.engine.step()
+        scene.engine.step()
+        self.assertEqual(scene.engine.state.current_node, Node.DECISION_MEDIATION)
+        finding = scene.artifacts.read_json(scene.engine.state.decision_handoff_ref)
+        self.assertEqual(finding["category"], "TRUE_UNRESOLVED_BLOCKER")
         self.assertEqual(scene.git_facts(), at_gate)
         self.assertIsNone(scene.runtime().last_commit_receipt)
         self.assertFalse(scene.engine.state.task_checkpoint_refs)

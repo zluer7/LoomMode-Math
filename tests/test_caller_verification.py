@@ -1,5 +1,6 @@
 """C5 caller fact handoff through real Engine/RoleRuntime; scripted envelopes only."""
 import copy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -168,13 +169,30 @@ class CallerVerificationTests(unittest.TestCase):
         self.scene.engine.step()
         self.assertEqual(self.scene.engine.state.current_node, 'DISCUSS_NORMAL')
 
+    def test_temporary_caller_scope_label_is_corrected_before_intent_publication(self):
+        script = self.scene.adapter.script
+        index = next(i for i, (node, _) in enumerate(script) if node == Node.TASK_SELECTION)
+        node, valid = script[index]
+        invalid = copy.deepcopy(valid)
+        invalid['intent']['authority_refs'].append('HOST_CALLER_ROOT_TASK')
+        script.insert(index, (node, invalid))
+        state = self.draft()
+        self.assertEqual(len(state.artifact_refs['TASK_INTENT']), 1)
+        persisted = self.scene.artifacts.read_json(state.formal_task_intent_ref)
+        self.assertEqual(persisted, valid['intent'])
+        self.assertNotIn('HOST_CALLER_ROOT_TASK', persisted['authority_refs'])
+        self.scene.engine.step()
+        self.assertEqual(self.scene.engine.state.current_node, Node.DISCUSS_NORMAL)
+
     def test_repeated_selection_error_reaches_decision_without_a_persisted_intent(self):
         script = self.scene.adapter.script
         index = next(i for i, (node, _) in enumerate(script) if node == Node.TASK_SELECTION)
         node, valid = script[index]
         invalid = copy.deepcopy(valid)
         invalid['intent']['scope'].append('outside.py')
-        script[index:index] = [(node, invalid), (node, invalid), (Node.DECISION_MEDIATION, mediation('RETAIN_INTERNAL'))]
+        direction = mediation('RETAIN_INTERNAL', handoff='Select the root Intent using only the ordered pinned paths.')
+        direction['mediation']['notice'] = None
+        script[index:index] = [(node, invalid), (node, invalid), (Node.DECISION_MEDIATION, direction)]
         self.scene.advance(Node.DECISION_MEDIATION)
         state = self.scene.engine.state
         self.assertIsNone(state.formal_task_intent_ref)
@@ -184,6 +202,33 @@ class CallerVerificationTests(unittest.TestCase):
         self.scene.advance(Node.CONSTRAINT_DRAFT)
         self.assertEqual(self.scene.engine.grant().authority_ref, 'owner')
         self.assertFalse(self.scene.engine.state.owner_accepted)
+
+    def test_shared_stage_scope_is_wider_than_exact_root_intent(self):
+        engine = self.scene.engine
+        root_policy = self.scene.executor.task_policies['FX-A1-A0']
+        stage_policy = replace(root_policy, readable_paths=(*root_policy.readable_paths, 'followup.py'),
+                               writable_paths=(*root_policy.writable_paths, 'followup.py'),
+                               commit_messages=('[{task_id}] Record fixture checkpoint',))
+        self.config['policy'] = {'commit_messages': list(stage_policy.commit_messages)}
+        verifier = CallerVerification(self.config, engine.authority, self.scene.executor.task_policies,
+                                      stage_policy=stage_policy)
+        engine.caller_verification = verifier
+        selection = next(reply for node, reply in self.scene.adapter.script if node == Node.TASK_SELECTION)
+        root = selection['intent']
+        self.assertTrue(verifier.selection_input_matches(root))
+        self.assertFalse(verifier.selection_input_matches({**root, 'scope': ['followup.py']}))
+        successor = {**root, 'task_id': 'FX-A1-A1', 'scope': ['followup.py']}
+        self.assertTrue(verifier.selection_input_matches(successor))
+        self.assertFalse(verifier.selection_input_matches({**successor, 'scope': ['outside.py']}))
+        self.assertFalse(verifier.selection_input_matches({**successor, 'scope': ['followup.py', 'followup.py']}))
+        self.assertFalse(verifier.selection_input_matches({**successor, 'authority_refs': ['owner']}))
+        state = engine.state.as_dict()
+        facts = verifier.materials(state, Node.TASK_SELECTION.value, engine.authority, engine.authority)
+        bounds = json.loads(facts['HOST_CALLER_ROOT_TASK'])
+        self.assertEqual(bounds['scope'], list(root_policy.writable_paths))
+        self.assertEqual(bounds['stage_task_scope'], list(stage_policy.writable_paths))
+        self.assertEqual(bounds['stage_task_allow_no_dev_change'], stage_policy.allow_no_dev_change)
+        self.assertEqual(bounds['stage_task_fixed_tests'], [spec.test_id for spec in stage_policy.test_specs])
 
     def test_ordinary_dispatch_needs_no_resource_supplement_or_numeric_limits(self):
         resource = json.loads(self.sources['approved-resources'])

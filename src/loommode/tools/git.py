@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from loommode.codex.errors import ErrorCategory, LoomModeError
+from loommode.codex.errors import ErrorCategory, LoomModeError, ToolPreflightError
 from .filesystem import normalize_relative
 from .test_runner import CommandResult
 
@@ -65,13 +65,14 @@ class GitRuntime:
         if probe.exit_code != 0 or probe.stdout.strip() != "true":
             raise LoomModeError(ErrorCategory.CONFIG_ERROR, "workspace is not a Git worktree")
 
-    def _run(self, args: tuple[str, ...]) -> CommandResult:
+    def _run(self, args: tuple[str, ...], *, path_input: str | None = None) -> CommandResult:
         started = time.monotonic()
         try:
             process = subprocess.run(
                 ["git", *args],
                 cwd=str(self.workspace),
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if path_input is None else None,
+                input=path_input,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -107,7 +108,7 @@ class GitRuntime:
         return result
 
     def status(self) -> CommandResult:
-        return self._require_success(self._run(("status", "--porcelain=v1")), "status")
+        return self._require_success(self._run(("--no-optional-locks", "status", "--porcelain=v1")), "status")
 
     def inventory(self) -> dict[str, object]:
         """Complete, path-only checkpoint facts; unknown directories are not opened.
@@ -173,29 +174,68 @@ class GitRuntime:
             raise LoomModeError(ErrorCategory.TOOL_EXECUTION_ERROR, "staged path inventory was truncated")
         return tuple(path.replace("\\", "/") for path in result.stdout.split("\0") if path)
 
-    def stage(self, paths: list[str]) -> dict[str, object]:
-        normalized = tuple(normalize_relative(path) for path in paths)
+    def _stage_paths(self, paths: list[str]) -> tuple[str, ...]:
+        try:
+            normalized = tuple(normalize_relative(path) for path in paths)
+        except LoomModeError as exc:
+            raise ToolPreflightError(exc.record.category, exc.record.message) from exc
         if not normalized or len(set(normalized)) != len(normalized):
-            raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "stage requires unique explicit paths")
+            raise ToolPreflightError(ErrorCategory.TOOL_PERMISSION_ERROR, "stage requires unique explicit paths")
         denied = sorted(set(normalized) - self.stageable)
         if denied:
-            raise LoomModeError(
+            raise ToolPreflightError(
                 ErrorCategory.TOOL_PERMISSION_ERROR,
                 "one or more stage paths are not authorized",
                 details={"denied": denied},
             )
-        result = self._require_success(self._run(("add", "--", *normalized)), "exact stage")
+        return normalized
+
+    def stage_readiness(self, paths: list[str]) -> dict[str, object]:
+        """Test exact stage paths, including paths a Task has yet to create."""
+        normalized = self._stage_paths(paths)
+        index = self._require_success(self._run(("rev-parse", "--path-format=absolute",
+                                                "--git-path", "index.lock")), "index lock path")
+        if index.truncated or index.stderr.strip() or not Path(index.stdout.strip()).is_absolute():
+            raise LoomModeError(ErrorCategory.TOOL_EXECUTION_ERROR, "unknown Git index lock path")
+        if Path(index.stdout.strip()).exists():
+            return {"ready": False, "reason": "INDEX_BUSY", "paths": list(normalized)}
+        sparse = self._run(("config", "--bool", "--get", "core.sparseCheckout"))
+        if sparse.truncated or sparse.exit_code not in {0, 1} or sparse.stderr.strip():
+            return {"ready": False, "reason": "SPARSE_CONFIGURATION_UNAVAILABLE", "paths": list(normalized)}
+        if sparse.exit_code == 0 and sparse.stdout.strip() == "true":
+            rules = self._run(("sparse-checkout", "check-rules", "-z"),
+                              path_input="\0".join(normalized) + "\0")
+            if rules.exit_code == 0 and not rules.truncated and not rules.stderr.strip():
+                included = set(rules.stdout.rstrip("\0").split("\0"))
+                if not set(normalized) <= included:
+                    return {"ready": False, "reason": "SPARSE_PATH_EXCLUDED", "paths": list(normalized)}
+            elif rules.exit_code != 129 or "usage:" not in rules.stderr:
+                return {"ready": False, "reason": "SPARSE_CONFIGURATION_UNAVAILABLE", "paths": list(normalized)}
+            # Git versions without check-rules can still probe actual files.
+        result = self._run(("--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+                            "add", "--dry-run", "--ignore-missing", "--", *normalized))
+        if result.exit_code == 0 and not result.truncated and not result.stderr.strip():
+            reason = "READY"
+        elif "outside of your sparse-checkout definition" in result.stderr and not result.truncated:
+            reason = "SPARSE_PATH_EXCLUDED"
+        else:
+            reason = "EXACT_STAGE_PROBE_FAILED"
+        return {"ready": reason == "READY", "reason": reason, "paths": list(normalized)}
+
+    def stage(self, paths: list[str]) -> dict[str, object]:
+        normalized = self._stage_paths(paths)
+        result = self._require_success(self._run(("--literal-pathspecs", "add", "--", *normalized)), "exact stage")
         return {"paths": list(normalized), "staged_files": list(self.staged_files()), "exit_code": result.exit_code}
 
     def commit(self, message: str) -> CommitReceipt:
         if message not in self.commit_messages:
-            raise LoomModeError(ErrorCategory.TOOL_PERMISSION_ERROR, "commit message is not authorized")
+            raise ToolPreflightError(ErrorCategory.TOOL_PERMISSION_ERROR, "commit message is not authorized")
         staged = self.staged_files()
         if not staged:
-            raise LoomModeError(ErrorCategory.TOOL_EXECUTION_ERROR, "nothing is staged")
+            raise ToolPreflightError(ErrorCategory.TOOL_EXECUTION_ERROR, "nothing is staged")
         denied = sorted(set(staged) - self.stageable)
         if denied:
-            raise LoomModeError(
+            raise ToolPreflightError(
                 ErrorCategory.TOOL_PERMISSION_ERROR,
                 "commit contains unauthorized staged paths",
                 details={"denied": denied},

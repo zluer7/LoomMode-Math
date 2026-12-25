@@ -124,6 +124,8 @@ class AdapterTurnResult:
 
 
 class ThinCodexAdapter:
+    uses_child_process = True
+
     def __init__(
         self,
         *,
@@ -264,7 +266,7 @@ class ThinCodexAdapter:
                     raise LoomModeError(ErrorCategory.CONFIG_ERROR, "Context ownership changed before close")
                 with self._metadata_lock:
                     self.registry.resource(thread_id, ResourceState.RELEASED,
-                                           receipt={"proof": "OWNED_PROCESS_EXIT", **receipt})
+                                           receipt={"proof": ("OWNED_PROCESS_EXIT" if self.uses_child_process else "LOCAL_CONTEXT_RETIRED"), **receipt})
                     self._released_count += 1
                     self._runtimes.pop(thread_id, None)
                     self._owned.remove(thread_id)
@@ -294,7 +296,7 @@ class ThinCodexAdapter:
             reasons.append("host callback process/tree/IO release is unproved")
         process = self.client.process
         alive = bool(process and process.poll() is None)
-        if self._connected and not self._closed and not alive:
+        if self.uses_child_process and self._connected and not self._closed and not alive:
             reasons.append("connected Adapter child exited unexpectedly; no restart/replay")
         for thread_id in self._owned:
             record = self.registry.get(thread_id)
